@@ -1,0 +1,21 @@
+[package]
+name = "vidi-scan"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/vidichain/vidi-scan"
+homepage = "https://vidichain.com"
+description = "Static zero-JS block-explorer snapshot for the VIDI testnet"
+keywords = ["block-explorer", "snapshot", "static-site", "audit"]
+categories = ["command-line-utilities", "web-programming"]
+
+[[bin]]
+name = "vidi-scan"
+path = "src/main.rs"
+
+[dependencies]
+tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

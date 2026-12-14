@@ -1,0 +1,86 @@
+<!--
+Copyright 2026 The VIDI Project Authors
+SPDX-License-Identifier: Apache-2.0
+Licensed under the Apache License, Version 2.0 — see the LICENSE file
+shipped alongside this crate. You may not use this file except in
+compliance with the License.
+-->
+<!doctype html>
+<html lang="{html_lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{b_title}</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="https://www.vidichain.com/assets/site.css?v=36">
+<style>
+  /* Explorer components — the design system lives in the shared site.css. */
+  :root { --fg:var(--ink); --bg:var(--paper); --card:var(--paper-2); --line:var(--hair); --ok:#0a7d43; }
+  main { max-width:1760px; margin:0 auto; padding:24px 32px 56px; }
+  h1 { font-family:var(--serif); font-weight:400; font-size:clamp(30px,3.4vw,44px); letter-spacing:-.01em; margin:0 0 10px; }
+  .sub { color:var(--muted); font-size:16px; margin:0 0 20px; max-width:78ch; }
+  details { background:var(--card); border:1px solid var(--line); border-radius:3px; padding:10px 14px; margin:8px 0; }
+  summary { cursor:pointer; font-size:.95rem; }
+  summary b { font-size:1.05rem; }
+  summary code { font-size:.85rem; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; font-size:.9rem; }
+  th,td { text-align:left; padding:6px 10px; border-top:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; width:14rem; vertical-align:top; }
+  code { background:var(--paper-2); padding:0.1em 0.35em; border-radius:3px; font-size:.88em; word-break:break-all; }
+  .ok { color:var(--ok); font-weight:600; }
+  .note { color:var(--muted); font-size:.88rem; margin-top:6px; }
+  .links a { color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="ribbon"></div>
+<div class="topbar">
+  <div class="wrap">
+    <a class="brand" href="{brand_home}"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 96 96"><path fill="var(--tb-ink)" d="M7 14L42 84L54 84L89 14L75 14L56 52L56 61L40 61L40 52L21 14Z"/><rect x="40" y="45" width="16" height="16" fill="var(--tb-accent)"/></svg></span><span class="brand-word"><svg viewBox="0 10 152 64" aria-hidden="true"><g fill="var(--tb-ink)"><path d="M0 14L25 70L36 70L50 14L39 14L25 45L11 14Z"/><path d="M60 14h11v56H60z"/><path fill-rule="evenodd" d="M79 14h11v56H79zM90 14h31l9 28-9 28H90zM101 25h12l5 17-5 17h-12z"/><path d="M139 14h11v56h-11z"/></g></svg></span></a>
+    <nav aria-label="{nav_aria}">
+{nav_items}
+      <span class="lang">
+{langbar}
+      </span>
+    </nav>
+  </div>
+</div>
+<div class="strap">
+  <div class="wrap">
+    <span>{strap1}</span>
+    <span>{b_strap2}</span>
+  </div>
+</div>
+<main class="wrap">
+  <h1>{b_h1}</h1>
+  <p class="sub">{b_sub}</p>
+  <p class="links note">{b_summary} <a href="/">network.vidichain.com</a>
+  · {b_mainnet} <a href="/mainnet.html">{b_mainnet_state}</a> · {b_api} <code>https://network.vidichain.com/index-api/&lt;stats | height/&lt;h&gt; | addr/&lt;a&gt; | tx/&lt;id&gt;&gt;</code>
+  · {b_rows} <a href="/blocks.jsonl">blocks.jsonl</a> · {b_raw}
+  <a href="/genesis_ledger.vldg">genesis_ledger.vldg</a></p>
+
+  <h2 style="margin:34px 0 4px">{b_all_h}</h2>
+  <p class="note" style="margin:0 0 10px">{b_all_note}</p>
+
+  {blocks_table}
+
+  {rows_html}
+
+  <p class="note">{b_older}</p>
+</main>
+<footer>
+  <div class="wrap">
+    <nav class="foot-nav" aria-label="{foot_aria}">
+{foot_nav}
+    </nav>
+    <div class="foot-grid">
+      <div>
+        <div class="slogan">Mine on the level. AI work, human vidi.</div>
+        <div class="mono muted" style="margin-top:8px;font-size:12px;letter-spacing:.10em">VIDI — Real AI work. Every block checkable. Trust nothing, check everything.</div>
+      </div>
+    </div>
+    <p class="fine foot-legal">&copy; 2026 VIDI &middot; vidichain.com &mdash; Mine on the level. AI work, human vidi. &middot; No premine &middot; 70/30/0 &middot; ML-DSA-87 (FIPS 204)</p>
+  </div>
+</footer>
+</body>
+</html>

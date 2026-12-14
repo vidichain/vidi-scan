@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/vidi-scan"]
+
+[profile.release]
+opt-level = 3
+
+# vidi-scan — static zero-JS block-explorer snapshot (application repo:
+# "see what happened on chain"). Reads a blocks.jsonl export and renders a
+# self-contained HTML page: supply conservation (the permanent 70/30/0 split,
+# verified per block), difficulty history, miner roster, recent blocks.
+# Depends on tnet-core (vidi-node) for the protocol constants it audits.
