@@ -3,8 +3,8 @@
 //! One canonical English page template per face (`page.html`, `blocks-page.html`)
 //! plus the `i18n.json` dictionary: every visible string is looked up per
 //! language, and the chrome (top nav, language bar, footer columns) is built
-//! here so all eight faces carry the site-wide vocabulary already in service on
-//! www.vidichain.com (red line 4). English is the canonical source; every
+//! here so all twenty-one faces carry the site-wide vocabulary already in
+//! service on www.vidichain.com (red line 4). English is the canonical source; every
 //! derived language must carry the complete key set or the render fails loudly.
 //!
 //! Placeholder syntax is `{name}` where `name` is `[A-Za-z0-9_]+`. Substitution
@@ -20,18 +20,35 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const LANGS: [&str; 8] = ["en", "zh", "es", "pt", "ja", "ko", "fr", "ru"];
+pub const LANGS: [&str; 21] = [
+    "en", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
+    "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
+];
 
-/// Language-bar labels and attributes, in service site-wide.
-const LANGBAR: [(&str, &str, &str); 8] = [
+/// Language-bar labels and attributes, in service site-wide (the same
+/// sequence the marketing site's switcher carries).
+const LANGBAR: [(&str, &str, &str); 21] = [
     ("en", "EN", "en"),
-    ("zh", "中文", "zh-CN"),
+    ("ar", "العربية", "ar"),
+    ("id", "ID", "id"),
     ("es", "ES", "es"),
-    ("pt", "PT", "pt-BR"),
-    ("ja", "日本語", "ja"),
-    ("ko", "한국어", "ko"),
+    ("zh", "中文", "zh-CN"),
+    ("hr", "HR", "hr"),
+    ("de", "DE", "de"),
+    ("el", "EL", "el"),
+    ("he", "עברית", "he"),
     ("fr", "FR", "fr"),
+    ("it", "IT", "it"),
+    ("ja", "日本語", "ja"),
+    ("nl", "NL", "nl"),
+    ("ko", "한국어", "ko"),
+    ("pl", "PL", "pl"),
+    ("pt", "PT", "pt-BR"),
     ("ru", "RU", "ru"),
+    ("ro", "RO", "ro"),
+    ("tr", "TR", "tr"),
+    ("sk", "SK", "sk"),
+    ("sv", "SV", "sv"),
 ];
 
 const MAIN: &str = "https://www.vidichain.com/";
@@ -59,7 +76,7 @@ fn table() -> &'static HashMap<String, HashMap<String, String>> {
 }
 
 /// Fail loudly if a language is missing keys (the strip cycle renders all
-/// eight faces every refresh — a partial dictionary must never publish a
+/// twenty-one faces every refresh — a partial dictionary must never publish a
 /// half-translated face).
 pub fn validate(lang: &str) -> Result<(), String> {
     let t = table();
@@ -129,13 +146,26 @@ pub fn tf(lang: &str, key: &str, vars: &[(&str, &str)]) -> String {
 fn lang_prefix(lang: &str) -> &'static str {
     match lang {
         "en" => "",
-        "zh" => "zh/",
+        "ar" => "ar/",
+        "id" => "id/",
         "es" => "es/",
-        "pt" => "pt/",
-        "ja" => "ja/",
-        "ko" => "ko/",
+        "zh" => "zh/",
+        "hr" => "hr/",
+        "de" => "de/",
+        "el" => "el/",
+        "he" => "he/",
         "fr" => "fr/",
+        "it" => "it/",
+        "ja" => "ja/",
+        "nl" => "nl/",
+        "ko" => "ko/",
+        "pl" => "pl/",
+        "pt" => "pt/",
         "ru" => "ru/",
+        "ro" => "ro/",
+        "tr" => "tr/",
+        "sk" => "sk/",
+        "sv" => "sv/",
         _ => panic!("i18n: unknown language {lang}"),
     }
 }
@@ -151,6 +181,15 @@ pub fn html_lang(lang: &str) -> &'static str {
             }
             panic!("i18n: unknown language {lang}")
         }
+    }
+}
+
+/// Right-to-left languages carry `dir="rtl"` on <html>; every other face
+/// renders without a dir attribute (the browser default is LTR).
+pub fn dir_attr(lang: &str) -> &'static str {
+    match lang {
+        "ar" | "he" => " dir=\"rtl\"",
+        _ => "",
     }
 }
 
@@ -205,9 +244,9 @@ pub fn nav_items(lang: &str) -> String {
     out
 }
 
-/// Language bar: eight links inside the network site itself (this is the
-/// fix — the switcher used to point at the marketing site's language roots).
-/// `page` is "index" or "blocks".
+/// Language bar: twenty-one links inside the network site itself (this is
+/// the fix — the switcher used to point at the marketing site's language
+/// roots). `page` is "index" or "blocks".
 pub fn langbar(lang: &str, page: &str) -> String {
     let mut out = String::new();
     for (code, label, tag) in LANGBAR {

@@ -126,10 +126,10 @@ fn run_raw(args: &[&str]) -> (i32, String, String) {
 }
 
 /// Red line 4, process level: `--langs-out` / `--blocks-langs-out` write the
-/// eight faces (root = en, lang dirs = zh es pt ja ko fr ru) from one parse —
+/// twenty-one faces (root = en, one dir per other language) from one parse —
 /// the exact call shape the strip cycle makes.
 #[test]
-fn langs_out_writes_all_eight_faces() {
+fn langs_out_writes_all_twenty_one_faces() {
     let a = v03::genesis_anchor().unwrap();
     let d = tempdir("langs");
     let ledger = d.join("blocks.jsonl");
@@ -143,7 +143,10 @@ fn langs_out_writes_all_eight_faces() {
         idx.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "index faces failed: {err}");
-    for lang in ["", "zh", "es", "pt", "ja", "ko", "fr", "ru"] {
+    for lang in [
+        "", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
+        "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
+    ] {
         let p = if lang.is_empty() {
             idx.join("index.html")
         } else {
@@ -159,7 +162,10 @@ fn langs_out_writes_all_eight_faces() {
         idx.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "blocks faces failed: {err}");
-    for lang in ["", "zh", "es", "pt", "ja", "ko", "fr", "ru"] {
+    for lang in [
+        "", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
+        "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
+    ] {
         let p = if lang.is_empty() {
             idx.join("blocks.html")
         } else {

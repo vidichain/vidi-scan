@@ -2,14 +2,14 @@
 //!
 //!   vidi-scan <ledger> [--out <index.html>] [--blocks-out <blocks.html>]
 //!                     [--pool-stats <stats.json>]
-//!   vidi-scan <ledger> --langs-out <dir>          # index faces, 8 languages
-//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks faces, 8 languages
+//!   vidi-scan <ledger> --langs-out <dir>          # index faces, 21 languages
+//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks faces, 21 languages
 //!
 //! Localized faces (red line 4): `--langs-out` writes `<dir>/index.html` (en)
-//! plus `<dir>/<lang>/index.html` for zh/es/pt/ja/ko/fr/ru; the blocks face
-//! mirrors that tree. The language bar on every face points inside this site.
-//! English is canonical (`src/i18n.json`); all eight dictionaries are
-//! validated at startup — a missing key aborts the render.
+//! plus `<dir>/<lang>/index.html` for the other twenty languages; the blocks
+//! face mirrors that tree. The language bar on every face points inside this
+//! site. English is canonical (`src/i18n.json`); all twenty-one dictionaries
+//! are validated at startup — a missing key aborts the render.
 //!
 //! Reads a chain ledger export (one JSON row per line) and renders a
 //! self-contained HTML page — no JavaScript, no external assets:
@@ -1397,6 +1397,7 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
         BLOCKS_PAGE,
         &[
             ("html_lang", i18n::html_lang(lang)),
+            ("dir_attr", i18n::dir_attr(lang)),
             ("b_title", &i18n::s(lang, "b_title")),
             ("b_h1", &i18n::s(lang, "b_h1")),
             ("b_strap2", &i18n::s(lang, "b_strap2")),
@@ -1915,6 +1916,7 @@ fn render(
         include_str!("page.html"),
         &[
             ("html_lang", i18n::html_lang(lang)),
+            ("dir_attr", i18n::dir_attr(lang)),
             ("i_title", &i18n::s(lang, "i_title")),
             ("brand_home", &i18n::brand_home(lang)),
             ("nav_aria", &i18n::s(lang, "nav_aria")),
@@ -2097,9 +2099,9 @@ mod tests {
         }
     }
 
-    /// The blocks face carries the same eight languages; every label and the
-    /// per-block disclosure template must localize and the language bar must
-    /// stay on this site.
+    /// The blocks face carries the same twenty-one languages; every label and
+    /// the per-block disclosure template must localize and the language bar
+    /// must stay on this site.
     #[test]
     fn blocks_face_renders_all_languages() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
@@ -2107,7 +2109,11 @@ mod tests {
         for lang in i18n::LANGS {
             let html = render_blocks(line, &stats, lang);
             assert!(
-                html.contains(&format!("<html lang=\"{}\">", i18n::html_lang(lang))),
+                html.contains(&format!(
+                    "<html lang=\"{}\"{}>",
+                    i18n::html_lang(lang),
+                    i18n::dir_attr(lang)
+                )),
                 "{lang}: blocks html lang"
             );
             assert!(!html.contains("{b_"), "{lang}: unfilled blocks token");
@@ -2145,7 +2151,11 @@ mod tests {
             stats.container = Container::Vldg;
             let html = render(&stats, &rows, &unver, &a, None, lang);
             assert!(
-                html.contains(&format!("<html lang=\"{}\">", i18n::html_lang(lang))),
+                html.contains(&format!(
+                    "<html lang=\"{}\"{}>",
+                    i18n::html_lang(lang),
+                    i18n::dir_attr(lang)
+                )),
                 "{lang}: html lang attribute"
             );
             assert!(!html.contains("{i_"), "{lang}: unfilled i18n token");
