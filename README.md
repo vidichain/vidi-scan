@@ -17,8 +17,8 @@ cargo build --release
 vidi-scan genesis_ledger.vldg --out index.html   # the node's binary ledger
 vidi-scan blocks.jsonl --out index.html          # a line-JSON export
 vidi-scan blocks.jsonl --out index.html --pool-stats pool-stats.json   # optional self-reported pool face
-vidi-scan blocks.jsonl --langs-out site/         # the English index face as site/index.html
-vidi-scan blocks.jsonl --blocks-langs-out site/  # the English blocks face as site/blocks.html
+vidi-scan blocks.jsonl --out site/index.html          # the English index face
+vidi-scan blocks.jsonl --blocks-out site/blocks.html  # the English blocks face
 ```
 
 Then open `index.html` with any static file server (or straight from disk).
@@ -32,8 +32,6 @@ it renders identically offline.
 | `<ledger>` (positional) | the chain ledger — the node's VLDG binary ledger or a line-JSON export; exactly one path |
 | `--out <file>` | write the index face to `file` |
 | `--blocks-out <file>` | write the blocks-explorer face to `file` (needs the line-JSON export rows, not the raw VLDG ledger) |
-| `--langs-out <dir>` | the English-only index face, written to `<dir>/index.html` (no per-language subtrees) |
-| `--blocks-langs-out <dir>` | the English-only blocks face, written to `<dir>/blocks.html` |
 | `--pool-stats <file>` | optional self-reported pool face, from a captured stats reply |
 
 Behavior pins: a flag-shaped token is refused loudly (`error: unknown flag …`,
@@ -42,15 +40,15 @@ refused; a missing flag value is fatal. With no face flag at all the index
 face defaults to `./index.html`; asking for only `--blocks-out` side-writes
 nothing.
 
-## Multi-language faces
+## English-only faces
 
-`--langs-out` / `--blocks-langs-out` write eight localized faces from one
-ledger parse: the root file is English (canonical), the seven derived
-languages (zh es pt ja ko fr ru) live in per-language directories, and the
-language bar on every face links inside the network site. Every visible
-string rides the `src/i18n.json` dictionary — 163 keys per language, eight
-languages — validated at startup: a language missing any English key aborts
-the render, so a partial dictionary can never publish a half-translated page.
+The site is English-only: `--out` and `--blocks-out` write the single
+English face each. There is no second language, no per-language directories,
+no language bar, and no external dictionary — every visible string is baked
+into the binary's English table (`src/en.rs`), and a missing key aborts the
+render, so a half-filled face can never publish. The retired
+`--langs-out` / `--blocks-langs-out` flags are an unknown-flag death, never
+a silent alias.
 
 ## What the audit checks
 

@@ -125,11 +125,11 @@ fn run_raw(args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// The English-only faces, process level: `--langs-out` / `--blocks-langs-out`
-/// write the single root face from one parse — the exact call shape the strip
-/// cycle makes — and no per-language subtree is ever created.
+/// The English-only faces, process level: `--out` / `--blocks-out` write the
+/// single English face each — no second face flag exists, no per-language
+/// subtree is ever created, and the unknown lang flags die loudly.
 #[test]
-fn langs_out_writes_the_english_face_only() {
+fn out_flags_write_the_english_face_only() {
     let a = v03::genesis_anchor().unwrap();
     let d = tempdir("langs");
     let ledger = d.join("blocks.jsonl");
@@ -137,10 +137,11 @@ fn langs_out_writes_the_english_face_only() {
     fs::write(&ledger, format!("{}\n", face_line(&b))).unwrap();
 
     let idx = d.join("faces");
+    fs::create_dir_all(&idx).unwrap();
     let (code, _out, err) = run_raw(&[
         ledger.to_str().unwrap(),
-        "--langs-out",
-        idx.to_str().unwrap(),
+        "--out",
+        idx.join("index.html").to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "index face failed: {err}");
     let html = fs::read_to_string(idx.join("index.html")).unwrap();
@@ -151,8 +152,8 @@ fn langs_out_writes_the_english_face_only() {
 
     let (code, _out, err) = run_raw(&[
         ledger.to_str().unwrap(),
-        "--blocks-langs-out",
-        idx.to_str().unwrap(),
+        "--blocks-out",
+        idx.join("blocks.html").to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "blocks face failed: {err}");
     let bhtml = fs::read_to_string(idx.join("blocks.html")).unwrap();
@@ -160,6 +161,17 @@ fn langs_out_writes_the_english_face_only() {
         bhtml.contains("<html lang=\"en\">"),
         "the en blocks face carries its lang attribute"
     );
+
+    // The multi-language face flags are gone: invoking one is an unknown-flag
+    // death, never a silent alias — a retired contract stays retired.
+    for flag in ["--langs-out", "--blocks-langs-out"] {
+        let (code, _out, err) = run_raw(&[ledger.to_str().unwrap(), flag, idx.to_str().unwrap()]);
+        assert_ne!(code, 0, "{flag} must not come back");
+        assert!(
+            err.contains("unknown flag"),
+            "{flag}: refusal names the flag, got: {err}"
+        );
+    }
 
     // No per-language subtree may exist: the language tree is retired, and a
     // directory under the faces root means a language face came back.

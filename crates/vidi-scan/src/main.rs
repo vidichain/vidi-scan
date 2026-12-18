@@ -2,15 +2,12 @@
 //!
 //!   vidi-scan <ledger> [--out <index.html>] [--blocks-out <blocks.html>]
 //!                     [--pool-stats <stats.json>]
-//!   vidi-scan <ledger> --langs-out <dir>          # index face (English)
-//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks face (English)
 //!
-//! The site is English-only: `--langs-out` writes the single
-//! `<dir>/index.html` face and `--blocks-langs-out` writes the single
-//! `<dir>/blocks.html` face — no per-language subtrees, no language bar.
-//! The flag names stay because the deployment's strip cycle calls them.
-//! English is canonical (`src/i18n.json`); the dictionary is validated at
-//! startup — a missing key aborts the render.
+//! The site is English-only: `--out` writes the single index face and
+//! `--blocks-out` the single blocks face — no per-language subtrees, no
+//! language bar, no second language anywhere in the tool. Every visible
+//! string comes from the baked-in English table (`src/en.rs`); a missing
+//! key aborts the render.
 //!
 //! Reads a chain ledger export (one JSON row per line) and renders a
 //! self-contained HTML page — no JavaScript, no external assets:
@@ -57,7 +54,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-mod i18n;
+mod en;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -80,11 +77,6 @@ fn main() {
     let mut out: Option<String> = None;
     let mut pool_stats_path: Option<String> = None;
     let mut blocks_out: Option<String> = None;
-    // English-only faces: one directory carrying index.html and blocks.html
-    // at the root, both rendered from one ledger parse. The flag names keep
-    // the deployment's calling contract; the per-language subtrees are gone.
-    let mut langs_out: Option<String> = None;
-    let mut blocks_langs_out: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -93,20 +85,6 @@ fn main() {
                     it.next()
                         .cloned()
                         .unwrap_or_else(|| die("missing value for --out")),
-                )
-            }
-            "--langs-out" => {
-                langs_out = Some(
-                    it.next()
-                        .cloned()
-                        .unwrap_or_else(|| die("missing value for --langs-out")),
-                )
-            }
-            "--blocks-langs-out" => {
-                blocks_langs_out = Some(
-                    it.next()
-                        .cloned()
-                        .unwrap_or_else(|| die("missing value for --blocks-langs-out")),
                 )
             }
             "--pool-stats" => {
@@ -136,7 +114,7 @@ fn main() {
         }
     }
     let ledger_path = ledger_path.unwrap_or_else(|| {
-        die("usage: vidi-scan <ledger.vldg|ledger.jsonl> [--out index.html] [--blocks-out blocks.html] [--langs-out dir] [--blocks-langs-out dir] [--pool-stats pool-stats.json]")
+        die("usage: vidi-scan <ledger.vldg|ledger.jsonl> [--out index.html] [--blocks-out blocks.html] [--pool-stats pool-stats.json]")
     });
 
     let anchor = v03::genesis_anchor().unwrap_or_else(|e| die(&format!("genesis anchor: {e}")));
@@ -167,7 +145,7 @@ fn main() {
         // scan Row model does not carry. A megabyte-scale clone of a
         // one-shot tool's input is the honest price of not entangling the
         // two parsers.
-        if blocks_out.is_some() || blocks_langs_out.is_some() {
+        if blocks_out.is_some() {
             export_text = Some(text.clone());
         }
         for (i, line) in text.lines().enumerate() {
@@ -197,15 +175,12 @@ fn main() {
     let mut stats = aggregate(&rows);
     stats.container = container;
     let pool = load_pool_stats(pool_stats_path.as_deref());
-    for lang in i18n::LANGS {
-        i18n::validate(lang).unwrap_or_else(|e| die(&e));
-    }
-    let html = render(&stats, &rows, &unver, &anchor, pool.as_ref(), "en");
+    let html = render(&stats, &rows, &unver, &anchor, pool.as_ref());
     // Small fix: write the index face when explicitly requested, or
     // when no face flag was given (legacy default). With only --blocks-out,
     // the caller asked for the blocks face alone — no cwd side-write.
     let out_path = out.clone().or_else(|| {
-        if blocks_out.is_none() && langs_out.is_none() && blocks_langs_out.is_none() {
+        if blocks_out.is_none() {
             Some("index.html".to_string())
         } else {
             None
@@ -224,45 +199,18 @@ fn main() {
             stats.container_label(),
         );
     }
-    // The English-only index face: one file at the directory root — no
-    // per-language subtree is ever created.
-    if let Some(dir) = &langs_out {
-        fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
-        let dst = format!("{dir}/index.html");
-        let page = render(&stats, &rows, &unver, &anchor, pool.as_ref(), "en");
-        fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
-        println!(
-            "langs index written: dir={} langs={} height={}",
-            dir,
-            i18n::LANGS.len(),
-            stats.height_max,
-        );
-    }
     // The block-explorer face — latest 64 blocks with full
     // header fields, one zero-JS <details> disclosure per block.
-    if blocks_out.is_some() || blocks_langs_out.is_some() {
+    if blocks_out.is_some() {
         let text = export_text.clone().unwrap_or_else(|| {
             die("the --blocks-out face needs the export-row jsonl (vidi-index export-vldg output), not the raw VLDG ledger — the explorer fields (prev / seals / tx counts) ride the export rows")
         });
         if let Some(bp) = &blocks_out {
-            let html = render_blocks(&text, &stats, "en");
+            let html = render_blocks(&text, &stats);
             fs::write(bp, html).unwrap_or_else(|e| die(&format!("write {}: {e}", bp)));
             println!(
                 "{} written: tip={} blocks_shown=64 face=zero-js",
                 bp, stats.height_max,
-            );
-        }
-        // The English-only blocks face: one file at the directory root.
-        if let Some(dir) = &blocks_langs_out {
-            fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
-            let dst = format!("{dir}/blocks.html");
-            let page = render_blocks(&text, &stats, "en");
-            fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
-            println!(
-                "langs blocks written: dir={} langs={} tip={}",
-                dir,
-                i18n::LANGS.len(),
-                stats.height_max,
             );
         }
     }
@@ -1579,7 +1527,7 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
 
 const BLOCKS_PAGE: &str = include_str!("blocks-page.html");
 
-fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
+fn render_blocks(text: &str, stats: &Stats) -> String {
     let mut blocks: Vec<(u64, Value)> = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -1602,17 +1550,17 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
         let (ts, bits) = (n("ts"), n("bits"));
         let unit = v.get("unit");
         let seal_word = if n("seals_count") == 1 {
-            i18n::s(lang, "b_seal_one")
+            en::s("b_seal_one")
         } else {
-            i18n::s(lang, "b_seal_many")
+            en::s("b_seal_many")
         };
         let gpu_cell = if gpu {
-            format!("<span class=\"ok\">{}</span>", i18n::s(lang, "b_gpu_ok"))
+            format!("<span class=\"ok\">{}</span>", en::s("b_gpu_ok"))
         } else {
             "—".to_string()
         };
-        let summary = i18n::fill(
-            &i18n::s(lang, "b_summary_fmt"),
+        let summary = en::fill(
+            &en::s("b_summary_fmt"),
             &[
                 ("h", &format!("<b>{h}</b>")),
                 ("hash", &format!("<code>{}</code>", html_esc(hash))),
@@ -1629,22 +1577,22 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
         let row = |k: &str, val: String| {
             format!("<tr><th>{k}</th><td>{val}</td></tr>\n")
         };
-        rows_html.push_str(&row(&i18n::s(lang, "b_d_height"), h.to_string()));
+        rows_html.push_str(&row(&en::s("b_d_height"), h.to_string()));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_parent"),
+            &en::s("b_d_parent"),
             format!("<code>{}</code>", html_esc(&short(prev))),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_diff"),
+            &en::s("b_d_diff"),
             format!("bits={bits} · work={}", html_esc(&work_of(bits as u32))),
         ));
-        rows_html.push_str(&row(&i18n::s(lang, "b_d_time"), utc(ts)));
+        rows_html.push_str(&row(&en::s("b_d_time"), utc(ts)));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_miner"),
+            &en::s("b_d_miner"),
             format!("<code>{}</code>", html_esc(miner)),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_cb"),
+            &en::s("b_d_cb"),
             format!(
                 "{} / {} VIDI",
                 format_atoms(n("coinbase_miner") as u128),
@@ -1652,11 +1600,11 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_fee"),
+            &en::s("b_d_fee"),
             format!("{} VIDI", format_atoms(n("fee_burned") as u128)),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_body"),
+            &en::s("b_d_body"),
             format!(
                 "txs={} · seals={} · vouches={}",
                 n("tx_count"),
@@ -1665,7 +1613,7 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_roots"),
+            &en::s("b_d_roots"),
             format!(
                 "<code>{}</code> · <code>{}</code> · <code>{}</code>",
                 html_esc(&short(s("tx_root"))),
@@ -1686,7 +1634,7 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-");
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_unit"),
+            &en::s("b_d_unit"),
             format!(
                 "seed=<code>{}</code> · nonce={nonce} · pow=<code>{}</code>",
                 html_esc(&short(seed)),
@@ -1694,11 +1642,11 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &i18n::s(lang, "b_d_gpu"),
+            &en::s("b_d_gpu"),
             if gpu {
-                i18n::s(lang, "b_d_gpu_yes")
+                en::s("b_d_gpu_yes")
             } else {
-                i18n::s(lang, "b_d_gpu_no")
+                en::s("b_d_gpu_no")
             },
         ));
         rows_html.push_str("</table>\n</details>\n");
@@ -1708,14 +1656,14 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
     // cards below carry the full per-block detail) — zero JS, plain table.
     let mut btable = format!(
         "<table class=\"bk\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>\n<tbody>\n",
-        i18n::s(lang, "b_d_height"),
-        i18n::s(lang, "b_th_hash"),
-        i18n::s(lang, "i_th_time"),
-        i18n::s(lang, "i_th_miner"),
-        i18n::s(lang, "b_th_coinbase_ms"),
-        i18n::s(lang, "b_th_tx"),
-        i18n::s(lang, "b_th_seals"),
-        i18n::s(lang, "b_th_gpu"),
+        en::s("b_d_height"),
+        en::s("b_th_hash"),
+        en::s("i_th_time"),
+        en::s("i_th_miner"),
+        en::s("b_th_coinbase_ms"),
+        en::s("b_th_tx"),
+        en::s("b_th_seals"),
+        en::s("b_th_gpu"),
     );
     for (h, v) in &blocks {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("-");
@@ -1724,7 +1672,7 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
         let (hash, miner) = (s("hash"), s("miner"));
         let ts = n("ts");
         let gpu_cell = if gpu {
-            i18n::s(lang, "b_yes")
+            en::s("b_yes")
         } else {
             "—".to_string()
         };
@@ -1743,8 +1691,7 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
     btable.push_str("</tbody>\n</table>\n");
 
     let rendered_at = utc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    let sub = i18n::tf(
-        lang,
+    let sub = en::tf(
         "b_sub",
         &[
             ("shown", &blocks.len().to_string()),
@@ -1752,16 +1699,16 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ("at", &rendered_at),
         ],
     );
-    i18n::fill(
+    en::fill(
         BLOCKS_PAGE,
         &[
-            ("html_lang", i18n::html_lang(lang)),
-            ("dir_attr", i18n::dir_attr(lang)),
-            ("b_title", &i18n::s(lang, "b_title")),
-            ("b_h1", &i18n::s(lang, "b_h1")),
-            ("b_strap2", &i18n::s(lang, "b_strap2")),
-            ("b_summary", &i18n::s(lang, "b_summary")),
-            ("b_mainnet", &i18n::s(lang, "b_mainnet")),
+            ("html_lang", en::html_lang()),
+            ("dir_attr", en::dir_attr()),
+            ("b_title", &en::s("b_title")),
+            ("b_h1", &en::s("b_h1")),
+            ("b_strap2", &en::s("b_strap2")),
+            ("b_summary", &en::s("b_summary")),
+            ("b_mainnet", &en::s("b_mainnet")),
             // genesis-day state face: the link text derives from the rendered
             // tip — height 0 (pre-genesis) keeps the "not launched yet" face,
             // any landed block flips to the live face. Static dictionary, no
@@ -1770,24 +1717,24 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             (
                 "b_mainnet_state",
                 &if stats.height_max > 0 {
-                    i18n::s(lang, "b_mainnet_live")
+                    en::s("b_mainnet_live")
                 } else {
-                    i18n::s(lang, "b_mainnet_state")
+                    en::s("b_mainnet_state")
                 },
             ),
-            ("b_api", &i18n::s(lang, "b_api")),
-            ("b_rows", &i18n::s(lang, "b_rows")),
-            ("b_raw", &i18n::s(lang, "b_raw")),
-            ("b_all_h", &i18n::s(lang, "b_all_h")),
-            ("b_all_note", &i18n::s(lang, "b_all_note")),
-            ("b_older", &i18n::s(lang, "b_older")),
+            ("b_api", &en::s("b_api")),
+            ("b_rows", &en::s("b_rows")),
+            ("b_raw", &en::s("b_raw")),
+            ("b_all_h", &en::s("b_all_h")),
+            ("b_all_note", &en::s("b_all_note")),
+            ("b_older", &en::s("b_older")),
             ("b_sub", &sub),
-            ("strap1", &i18n::s(lang, "strap1")),
-            ("nav_aria", &i18n::s(lang, "nav_aria")),
-            ("nav_items", &i18n::nav_items(lang)),
-            ("foot_aria", &i18n::s(lang, "foot_aria")),
-            ("foot_nav", &i18n::foot_nav(lang)),
-            ("brand_home", &i18n::brand_home(lang)),
+            ("strap1", &en::s("strap1")),
+            ("nav_aria", &en::s("nav_aria")),
+            ("nav_items", &en::nav_items()),
+            ("foot_aria", &en::s("foot_aria")),
+            ("foot_nav", &en::foot_nav()),
+            ("brand_home", &en::brand_home()),
             ("blocks_table", &btable),
             ("rows_html", &rows_html),
         ],
@@ -1825,15 +1772,15 @@ fn load_pool_stats(path: Option<&str>) -> Option<Value> {
 /// accounting, captured at snapshot time — rendered as-is and labeled
 /// self-reported, distinct from the measured chain faces above (settlements
 /// themselves are ordinary on-chain sends).
-fn pool_section(pool: Option<&Value>, lang: &str) -> String {
+fn pool_section(pool: Option<&Value>) -> String {
     let Some(pool) = pool else {
         return String::new();
     };
     let s = &pool["stats"];
     let lag = if s["funding_lag"].as_bool().unwrap_or(false) {
-        i18n::s(lang, "i_pool_lag_yes")
+        en::s("i_pool_lag_yes")
     } else {
-        i18n::s(lang, "i_pool_lag_no")
+        en::s("i_pool_lag_no")
     };
     let empty = Vec::new();
     let mut rows_html = String::new();
@@ -1850,9 +1797,9 @@ fn pool_section(pool: Option<&Value>, lang: &str) -> String {
             r["spot_strikes"].as_u64().unwrap_or(0),
             r["fwd_strikes"].as_u64().unwrap_or(0),
             if banned {
-                format!("<b>{}</b>", i18n::s(lang, "i_pool_banned"))
+                format!("<b>{}</b>", en::s("i_pool_banned"))
             } else {
-                i18n::s(lang, "i_pool_active")
+                en::s("i_pool_active")
             },
         ));
     }
@@ -1867,39 +1814,39 @@ fn pool_section(pool: Option<&Value>, lang: &str) -> String {
          <tr><td>{}</td><td>{}</td></tr></table>\
          <h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>{}\
          </table><p class=\"note\">{}</p>",
-        i18n::s(lang, "i_pool_h"),
-        i18n::s(lang, "i_th_property"),
-        i18n::s(lang, "i_th_value"),
-        i18n::s(lang, "i_pool_reg"),
+        en::s("i_pool_h"),
+        en::s("i_th_property"),
+        en::s("i_th_value"),
+        en::s("i_pool_reg"),
         s["miners"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_committed"),
+        en::s("i_pool_committed"),
         s["committed"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_window"),
+        en::s("i_pool_window"),
         s["window_weight"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_shares"),
+        en::s("i_pool_shares"),
         s["hits"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_spot"),
+        en::s("i_pool_spot"),
         s["spot_ok"].as_u64().unwrap_or(0),
         s["spot_fail"].as_u64().unwrap_or(0),
         s["spot_busy"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_rounds"),
+        en::s("i_pool_rounds"),
         s["rounds_paid"].as_u64().unwrap_or(0),
         s["rounds_delinquent"].as_u64().unwrap_or(0),
         s["rounds_burned"].as_u64().unwrap_or(0),
-        i18n::s(lang, "i_pool_lag"),
+        en::s("i_pool_lag"),
         lag,
-        i18n::s(lang, "i_pool_miners_h"),
-        i18n::s(lang, "i_th_miner"),
-        i18n::s(lang, "i_th_shares"),
-        i18n::s(lang, "i_th_window_weight"),
-        i18n::s(lang, "i_th_window_share"),
-        i18n::s(lang, "i_th_paid"),
-        i18n::s(lang, "i_th_best"),
-        i18n::s(lang, "i_th_spot"),
-        i18n::s(lang, "i_th_fwd"),
-        i18n::s(lang, "i_th_status"),
+        en::s("i_pool_miners_h"),
+        en::s("i_th_miner"),
+        en::s("i_th_shares"),
+        en::s("i_th_window_weight"),
+        en::s("i_th_window_share"),
+        en::s("i_th_paid"),
+        en::s("i_th_best"),
+        en::s("i_th_spot"),
+        en::s("i_th_fwd"),
+        en::s("i_th_status"),
         rows_html,
-        i18n::s(lang, "i_pool_note"),
+        en::s("i_pool_note"),
     )
 }
 
@@ -1909,7 +1856,6 @@ fn render(
     unver: &[Unverifiable],
     anchor: &[u8; 32],
     pool: Option<&Value>,
-    lang: &str,
 ) -> String {
     let supply = stats.supply_m + stats.supply_s;
     let recent: Vec<&Row> = rows.iter().rev().take(20).collect();
@@ -2041,8 +1987,7 @@ fn render(
         } else {
             format!("{}…", &r.block_hash[..8])
         };
-        let title = i18n::tf(
-            lang,
+        let title = en::tf(
             "i_node_title",
             &[
                 ("h", &r.height.to_string()),
@@ -2051,7 +1996,7 @@ fn render(
                 ("x", &html_esc(&hash)),
                 (
                     "g",
-                    &i18n::s(lang, if r.gpu_verified { "i_gpu_verified" } else { "i_verified" }),
+                    &en::s(if r.gpu_verified { "i_gpu_verified" } else { "i_verified" }),
                 ),
             ],
         );
@@ -2069,11 +2014,11 @@ fn render(
         ax = arrow_x,
         ax2 = arrow_x + 26.0,
         ty = mid - node_w / 2.0 + 3.5,
-        next = i18n::s(lang, "i_next"),
+        next = en::s("i_next"),
     ));
     let chain_svg = format!(
         "<svg viewBox=\"0 0 {svg_w:.0} {svg_h:.0}\" width=\"100%\" role=\"img\" aria-label=\"{aria}\" style=\"max-width:{svg_w:.0}px\">{chain_parts}</svg>",
-        aria = html_esc(&i18n::s(lang, "i_chain_aria")),
+        aria = html_esc(&en::s("i_chain_aria")),
     );
     let chain_n = n_c;
 
@@ -2081,8 +2026,7 @@ fn render(
     let (gpu_stat, gpu_sub) = if stats.n02 > 0 {
         (
             format!("{:.1}%", stats.gpu_ok as f64 * 100.0 / stats.n02 as f64),
-            i18n::tf(
-                lang,
+            en::tf(
                 "i_gpu_sub",
                 &[
                     ("a", &stats.gpu_ok.to_string()),
@@ -2093,8 +2037,7 @@ fn render(
     } else if stats.n03 > 0 {
         (
             format!("{:.1}%", stats.gpu_ok03 as f64 * 100.0 / stats.n03 as f64),
-            i18n::tf(
-                lang,
+            en::tf(
                 "i_gpu_sub",
                 &[
                     ("a", &stats.gpu_ok03.to_string()),
@@ -2104,16 +2047,15 @@ fn render(
         )
     } else {
         (
-            i18n::s(lang, "i_gpu_none"),
-            i18n::s(lang, "i_gpu_sub_none"),
+            en::s("i_gpu_none"),
+            en::s("i_gpu_sub_none"),
         )
     };
 
     // reward row: fixed under v0.2, per-height emission schedule under v0.3
     let mut reward = String::new();
     if stats.n02 > 0 {
-        reward.push_str(&i18n::tf(
-            lang,
+        reward.push_str(&en::tf(
             "i_rw_v02",
             &[("x", &format_atoms(REWARD_ATOMS as u128))],
         ));
@@ -2122,8 +2064,7 @@ fn render(
         if !reward.is_empty() {
             reward.push_str(" · ");
         }
-        reward.push_str(&i18n::tf(
-            lang,
+        reward.push_str(&en::tf(
             "i_rw_v03",
             &[
                 ("r0", &format_atoms(v03::reward_at(1) as u128)),
@@ -2136,8 +2077,7 @@ fn render(
     }
 
     let gaps_note = if stats.n03 > 0 {
-        let mut s = i18n::tf(
-            lang,
+        let mut s = en::tf(
             "i_gn_v03",
             &[
                 ("h", &stats.height_max.to_string()),
@@ -2147,31 +2087,30 @@ fn render(
             ],
         );
         if stats.n02 > 0 {
-            s.push_str(&i18n::s(lang, "i_gn_v02_suffix"));
+            s.push_str(&en::s("i_gn_v02_suffix"));
         }
         s
     } else {
-        i18n::s(lang, "i_gn_legacy")
+        en::s("i_gn_legacy")
     };
 
     let anchor_state = match stats.anchor_ok {
-        Some(true) => i18n::s(lang, "i_anchor_ok"),
-        Some(false) => i18n::s(lang, "i_anchor_bad"),
-        None => i18n::s(lang, "i_anchor_na"),
+        Some(true) => en::s("i_anchor_ok"),
+        Some(false) => en::s("i_anchor_bad"),
+        None => en::s("i_anchor_na"),
     };
     let anchor8 = v03::hash_str(anchor);
     let premine = if stats.n03 > 0 {
-        i18n::tf(
-            lang,
+        en::tf(
             "i_pm_v03",
             &[("h", &anchor8[..8]), ("state", &anchor_state)],
         )
     } else {
-        i18n::s(lang, "i_pm_legacy")
+        en::s("i_pm_legacy")
     };
 
     let audit_note = if stats.n03 > 0 {
-        i18n::s(lang, "i_audit_note")
+        en::s("i_audit_note")
     } else {
         "The split is checked per block against the protocol constant; the audit fails loudly on any deviation. This is a protocol commitment, not a promise.".to_string()
     };
@@ -2192,8 +2131,7 @@ fn render(
             .filter(|r| r.ver == Ver::V02)
             .map(|r| r.cb_m as u128 + r.cb_s as u128)
             .sum();
-        let mut note = i18n::tf(
-            lang,
+        let mut note = en::tf(
             "i_sn_v03",
             &[
                 ("n", &stats.n03.to_string()),
@@ -2202,15 +2140,14 @@ fn render(
             ],
         );
         if stats.n02 > 0 {
-            note.push_str(&i18n::tf(
-                lang,
+            note.push_str(&en::tf(
                 "i_sn_v02_suffix",
                 &[("v", &format_atoms(v02))],
             ));
         }
         note
     } else {
-        i18n::s(lang, "i_sn_legacy")
+        en::s("i_sn_legacy")
     };
 
     let unverif_section = if unver.is_empty() {
@@ -2218,11 +2155,11 @@ fn render(
     } else {
         let mut s = format!(
             "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
-            i18n::s(lang, "i_unverif_h"),
-            i18n::s(lang, "i_th_line"),
-            i18n::s(lang, "i_th_height"),
-            i18n::s(lang, "i_th_source"),
-            i18n::s(lang, "i_th_reason"),
+            en::s("i_unverif_h"),
+            en::s("i_th_line"),
+            en::s("i_th_height"),
+            en::s("i_th_source"),
+            en::s("i_th_reason"),
         );
         for u in unver {
             s.push_str(&format!(
@@ -2237,11 +2174,11 @@ fn render(
         }
         s.push_str(&format!(
             "</table><p class=\"note\">{}</p>",
-            i18n::s(lang, "i_unverif_note")
+            en::s("i_unverif_note")
         ));
         s
     };
-    let pool_section = pool_section(pool, lang);
+    let pool_section = pool_section(pool);
 
     let rendered_at = utc(
         std::time::SystemTime::now()
@@ -2249,111 +2186,106 @@ fn render(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     );
-    let sub = i18n::tf(
-        lang,
+    let sub = en::tf(
         "i_sub",
         &[("kind", stats.ledger_kind()), ("at", &rendered_at)],
     );
-    let card_height = i18n::tf(lang, "i_card_height", &[("blocks", &stats.n.to_string())]);
-    let curve_h = i18n::tf(lang, "i_curve_h", &[("n", &curve_n.to_string())]);
-    let split_val = i18n::tf(
-        lang,
+    let card_height = en::tf("i_card_height", &[("blocks", &stats.n.to_string())]);
+    let curve_h = en::tf("i_curve_h", &[("n", &curve_n.to_string())]);
+    let split_val = en::tf(
         "i_a_split_val",
         &[
             ("m", &format_atoms(stats.supply_m)),
             ("s", &format_atoms(stats.supply_s)),
         ],
     );
-    let viol = i18n::tf(lang, "i_a_viol", &[("n", &stats.n.to_string())]);
-    let bits_note = i18n::tf(
-        lang,
+    let viol = en::tf("i_a_viol", &[("n", &stats.n.to_string())]);
+    let bits_note = en::tf(
         "i_bits_note",
         &[("h", &RETARGET2_HEIGHT.to_string())],
     );
-    let last_w = i18n::tf(
-        lang,
+    let last_w = en::tf(
         "i_th_last_w",
         &[("w", &ROSTER_RECENT_WINDOW.to_string())],
     );
-    let roster_note = i18n::tf(
-        lang,
+    let roster_note = en::tf(
         "i_roster_note",
         &[("w", &ROSTER_RECENT_WINDOW.to_string())],
     );
-    let chain_h = i18n::tf(lang, "i_chain_h", &[("n", &chain_n.to_string())]);
+    let chain_h = en::tf("i_chain_h", &[("n", &chain_n.to_string())]);
 
-    i18n::fill(
+    en::fill(
         include_str!("page.html"),
         &[
-            ("html_lang", i18n::html_lang(lang)),
-            ("dir_attr", i18n::dir_attr(lang)),
-            ("i_title", &i18n::s(lang, "i_title")),
-            ("brand_home", &i18n::brand_home(lang)),
-            ("nav_aria", &i18n::s(lang, "nav_aria")),
-            ("nav_items", &i18n::nav_items(lang)),
-            ("strap1", &i18n::s(lang, "strap1")),
-            ("strap2", &i18n::s(lang, "strap2")),
-            ("i_h1", &i18n::s(lang, "i_h1")),
+            ("html_lang", en::html_lang()),
+            ("dir_attr", en::dir_attr()),
+            ("i_title", &en::s("i_title")),
+            ("brand_home", &en::brand_home()),
+            ("nav_aria", &en::s("nav_aria")),
+            ("nav_items", &en::nav_items()),
+            ("strap1", &en::s("strap1")),
+            ("strap2", &en::s("strap2")),
+            ("i_h1", &en::s("i_h1")),
             ("i_sub", &sub),
-            ("i_blocks_link", &i18n::s(lang, "i_blocks_link")),
-            ("i_rows_link", &i18n::s(lang, "i_rows_link")),
-            ("i_raw_link", &i18n::s(lang, "i_raw_link")),
-            ("i_files_note", &i18n::s(lang, "i_files_note")),
+            ("i_blocks_link", &en::s("i_blocks_link")),
+            ("i_rows_link", &en::s("i_rows_link")),
+            ("i_raw_link", &en::s("i_raw_link")),
+            ("i_files_note", &en::s("i_files_note")),
             ("height", &stats.height_max.to_string()),
             ("supply", &format_atoms(supply)),
             ("i_card_height", &card_height),
-            ("i_card_supply", &i18n::s(lang, "i_card_supply")),
+            ("i_card_supply", &en::s("i_card_supply")),
             ("miners", &stats.miners.len().to_string()),
-            ("i_card_miners", &i18n::s(lang, "i_card_miners")),
+            ("i_card_miners", &en::s("i_card_miners")),
             ("gpu_stat", &gpu_stat),
             ("gpu_sub", &gpu_sub),
             ("bits", &stats.bits_current.to_string()),
-            ("i_card_bits", &i18n::s(lang, "i_card_bits")),
+            ("i_card_bits", &en::s("i_card_bits")),
             ("supply_note", &supply_note),
             ("i_curve_h", &curve_h),
             ("net_curve", &net_curve),
-            ("i_curve_note", &i18n::s(lang, "i_curve_note")),
-            ("i_audit_h", &i18n::s(lang, "i_audit_h")),
-            ("i_th_property", &i18n::s(lang, "i_th_property")),
-            ("i_th_measured", &i18n::s(lang, "i_th_measured")),
-            ("i_a_reward", &i18n::s(lang, "i_a_reward")),
+            ("i_curve_note", &en::s("i_curve_note")),
+            ("i_audit_h", &en::s("i_audit_h")),
+            ("i_th_property", &en::s("i_th_property")),
+            ("i_th_measured", &en::s("i_th_measured")),
+            ("i_a_reward", &en::s("i_a_reward")),
             ("reward_row", &reward),
-            ("i_a_split", &i18n::s(lang, "i_a_split")),
+            ("i_a_split", &en::s("i_a_split")),
             ("i_a_split_val", &split_val),
             ("i_a_viol", &viol),
             ("violations", &stats.split_violations.to_string()),
-            ("i_a_cov", &i18n::s(lang, "i_a_cov")),
+            ("i_a_cov", &en::s("i_a_cov")),
             ("gaps_note", &gaps_note),
-            ("i_a_pre", &i18n::s(lang, "i_a_pre")),
+            ("i_a_pre", &en::s("i_a_pre")),
             ("premine_row", &premine),
             ("audit_note", &audit_note),
-            ("i_bits_h", &i18n::s(lang, "i_bits_h")),
-            ("i_th_height", &i18n::s(lang, "i_th_height")),
-            ("i_th_time", &i18n::s(lang, "i_th_time")),
-            ("i_th_bits", &i18n::s(lang, "i_th_bits")),
-            ("i_th_work", &i18n::s(lang, "i_th_work")),
-            ("i_th_rule", &i18n::s(lang, "i_th_rule")),
+            ("i_bits_h", &en::s("i_bits_h")),
+            ("i_th_height", &en::s("i_th_height")),
+            ("i_th_time", &en::s("i_th_time")),
+            ("i_th_bits", &en::s("i_th_bits")),
+            ("i_th_work", &en::s("i_th_work")),
+            ("i_th_rule", &en::s("i_th_rule")),
             ("bits_table", &bits_table),
             ("i_bits_note", &bits_note),
-            ("i_roster_h", &i18n::s(lang, "i_roster_h")),
-            ("i_th_miner", &i18n::s(lang, "i_th_miner")),
-            ("i_th_blocks", &i18n::s(lang, "i_th_blocks")),
-            ("i_th_share", &i18n::s(lang, "i_th_share")),
-            ("i_th_first_h", &i18n::s(lang, "i_th_first_h")),
-            ("i_th_last_h", &i18n::s(lang, "i_th_last_h")),
-            ("i_th_last_block", &i18n::s(lang, "i_th_last_block")),
+            ("i_roster_h", &en::s("i_roster_h")),
+            ("i_th_miner", &en::s("i_th_miner")),
+            ("i_th_blocks", &en::s("i_th_blocks")),
+            ("i_th_share", &en::s("i_th_share")),
+            ("i_th_first_h", &en::s("i_th_first_h")),
+            ("i_th_last_h", &en::s("i_th_last_h")),
+            ("i_th_last_block", &en::s("i_th_last_block")),
             ("i_th_last_w", &last_w),
-            ("i_th_gpu_blocks", &i18n::s(lang, "i_th_gpu_blocks")),
+            ("i_th_gpu_blocks", &en::s("i_th_gpu_blocks")),
             ("roster", &roster),
             ("i_roster_note", &roster_note),
             ("i_chain_h", &chain_h),
-            ("i_chain_note_pre", &i18n::s(lang, "i_chain_note_pre")),
-            ("i_chain_note_link", &i18n::s(lang, "i_chain_note_link")),
+            ("i_chain_note_pre", &en::s("i_chain_note_pre")),
+            ("i_chain_note_link", &en::s("i_chain_note_link")),
             ("chain_svg", &chain_svg),
             ("unverif_section", &unverif_section),
             ("pool_section", &pool_section),
-            ("foot_aria", &i18n::s(lang, "foot_aria")),
-            ("foot_nav", &i18n::foot_nav(lang)),
+            ("foot_aria", &en::s("foot_aria")),
+            ("foot_nav", &en::foot_nav()),
         ],
     )
 }
@@ -2456,7 +2388,7 @@ mod tests {
         walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, &a, None, "en");
+        let html = render(&stats, &rows, &unver, &a, None);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(std::path::Path::new(&dir).join("index.html"), html).unwrap();
     }
@@ -2468,12 +2400,12 @@ mod tests {
     fn blocks_face_renders_english_only() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
         let stats = aggregate(&[]);
-        let html = render_blocks(line, &stats, "en");
+        let html = render_blocks(line, &stats);
         assert!(html.contains("<html lang=\"en\">"), "blocks html lang");
         assert!(!html.contains("{b_"), "unfilled blocks token");
         assert!(!html.contains("{i_"), "unfilled i18n token");
         assert!(
-            html.contains(&i18n::s("en", "b_d_height")),
+            html.contains(&en::s("b_d_height")),
             "the English detail label is present"
         );
         assert!(!html.contains("hreflang"), "no language bar rides the face");
@@ -2489,35 +2421,35 @@ mod tests {
     fn blocks_mainnet_state_derives_from_the_rendered_tip() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
         let empty = aggregate(&[]);
-        let html_pre = render_blocks(line, &empty, "en");
+        let html_pre = render_blocks(line, &empty);
         assert!(
             html_pre.contains(&format!(
                 "mainnet.html\">{}</a>",
-                i18n::s("en", "b_mainnet_state")
+                en::s("b_mainnet_state")
             )),
             "tip 0 keeps the not-launched face"
         );
         assert!(
             !html_pre.contains(&format!(
                 "mainnet.html\">{}</a>",
-                i18n::s("en", "b_mainnet_live")
+                en::s("b_mainnet_live")
             )),
             "tip 0 must not claim the chain is live"
         );
         let mut landed = aggregate(&[]);
         landed.height_max = 1;
-        let html_live = render_blocks(line, &landed, "en");
+        let html_live = render_blocks(line, &landed);
         assert!(
             html_live.contains(&format!(
                 "mainnet.html\">{}</a>",
-                i18n::s("en", "b_mainnet_live")
+                en::s("b_mainnet_live")
             )),
             "a landed block flips the face to live"
         );
         assert!(
             !html_live.contains(&format!(
                 "mainnet.html\">{}</a>",
-                i18n::s("en", "b_mainnet_state")
+                en::s("b_mainnet_state")
             )),
             "the live face must not say not-launched"
         );
@@ -2539,14 +2471,14 @@ mod tests {
         walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, &a, None, "en");
+        let html = render(&stats, &rows, &unver, &a, None);
         assert!(html.contains("<html lang=\"en\">"), "html lang attribute");
         assert!(!html.contains("{i_"), "unfilled i18n token");
         assert!(!html.contains("{b_"), "unfilled blocks token");
         assert!(!html.contains("hreflang"), "no language bar rides the face");
         assert!(!html.contains("/ar/"), "no per-language subtree link");
         assert!(
-            html.contains(&i18n::s("en", "i_th_height")),
+            html.contains(&en::s("i_th_height")),
             "an English label is present"
         );
     }
@@ -2557,7 +2489,7 @@ mod tests {
     /// face is honestly labeled self-reported.
     #[test]
     fn pool_section_renders_rows_and_hides_when_absent() {
-        assert_eq!(pool_section(None, "en"), "");
+        assert_eq!(pool_section(None), "");
         let pool = serde_json::json!({"stats": {
             "miners": 2, "committed": 1, "window_weight": 12, "hits": 3,
             "spot_ok": 5, "spot_fail": 0, "spot_busy": 1,
@@ -2573,7 +2505,7 @@ mod tests {
                  "paid_cum": 777, "paid_hwm": 777,
                  "spot_strikes": 3, "fwd_strikes": 0, "banned": true}
             ]}});
-        let html = pool_section(Some(&pool), "en");
+        let html = pool_section(Some(&pool));
         assert!(html.contains("aabbccdd…"), "short address form rides the row");
         assert!(html.contains("75.0%"), "window share is rendered");
         assert!(
@@ -2589,7 +2521,7 @@ mod tests {
         let mut lagged = pool.clone();
         lagged["stats"]["funding_lag"] = serde_json::json!(true);
         assert!(
-            pool_section(Some(&lagged), "en").contains("waiting on pool wallet funding"),
+            pool_section(Some(&lagged)).contains("waiting on pool wallet funding"),
             "funding lag states itself plainly"
         );
     }
@@ -3617,7 +3549,7 @@ mod tests {
         }
         let mut stats = aggregate(&rows);
         stats.container = Container::Jsonl;
-        let html = render(&stats, &rows, &unver, anchor, None, "en");
+        let html = render(&stats, &rows, &unver, anchor, None);
         (rows, html)
     }
 
@@ -3628,7 +3560,7 @@ mod tests {
         walk_vldg(vldg, &mut rows, &mut unver, anchor).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, anchor, None, "en");
+        let html = render(&stats, &rows, &unver, anchor, None);
         (rows, html)
     }
 
