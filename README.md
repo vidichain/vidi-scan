@@ -17,8 +17,8 @@ cargo build --release
 vidi-scan genesis_ledger.vldg --out index.html   # the node's binary ledger
 vidi-scan blocks.jsonl --out index.html          # a line-JSON export
 vidi-scan blocks.jsonl --out index.html --pool-stats pool-stats.json   # optional self-reported pool face
-vidi-scan blocks.jsonl --langs-out site/         # eight localized index faces
-vidi-scan blocks.jsonl --blocks-langs-out site/  # eight localized blocks faces
+vidi-scan blocks.jsonl --langs-out site/         # the English index face as site/index.html
+vidi-scan blocks.jsonl --blocks-langs-out site/  # the English blocks face as site/blocks.html
 ```
 
 Then open `index.html` with any static file server (or straight from disk).
@@ -32,8 +32,8 @@ it renders identically offline.
 | `<ledger>` (positional) | the chain ledger — the node's VLDG binary ledger or a line-JSON export; exactly one path |
 | `--out <file>` | write the index face to `file` |
 | `--blocks-out <file>` | write the blocks-explorer face to `file` (needs the line-JSON export rows, not the raw VLDG ledger) |
-| `--langs-out <dir>` | index face in all eight languages: `<dir>/index.html` (en) plus `<dir>/<lang>/index.html` |
-| `--blocks-langs-out <dir>` | blocks face in all eight languages, same tree shape |
+| `--langs-out <dir>` | the English-only index face, written to `<dir>/index.html` (no per-language subtrees) |
+| `--blocks-langs-out <dir>` | the English-only blocks face, written to `<dir>/blocks.html` |
 | `--pool-stats <file>` | optional self-reported pool face, from a captured stats reply |
 
 Behavior pins: a flag-shaped token is refused loudly (`error: unknown flag …`,

@@ -1,11 +1,12 @@
-//! Network-face localization (vidi-scan).
+//! Network-face chrome (vidi-scan).
 //!
-//! One canonical English page template per face (`page.html`, `blocks-page.html`)
-//! plus the `i18n.json` dictionary: every visible string is looked up per
-//! language, and the chrome (top nav, language bar, footer columns) is built
-//! here so all twenty-one faces carry the site-wide vocabulary already in
-//! service on www.vidichain.com (red line 4). English is the canonical source; every
-//! derived language must carry the complete key set or the render fails loudly.
+//! One canonical English page template per face (`page.html`,
+//! `blocks-page.html`) plus the `i18n.json` dictionary. The site is
+//! English-only: the per-language page trees and the language switcher are
+//! retired, so every visible string is looked up in the single `en` table,
+//! and the chrome (top nav, footer columns) is built here so the network
+//! face carries the site-wide vocabulary already in service on
+//! www.vidichain.com. A missing key fails the render loudly.
 //!
 //! Placeholder syntax is `{name}` where `name` is `[A-Za-z0-9_]+`. Substitution
 //! is single-pass: inserted values are never re-scanned, so a dictionary value
@@ -20,36 +21,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const LANGS: [&str; 21] = [
-    "en", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
-    "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
-];
-
-/// Language-bar labels and attributes, in service site-wide (the same
-/// sequence the marketing site's switcher carries).
-const LANGBAR: [(&str, &str, &str); 21] = [
-    ("en", "EN", "en"),
-    ("ar", "العربية", "ar"),
-    ("id", "ID", "id"),
-    ("es", "ES", "es"),
-    ("zh", "中文", "zh-CN"),
-    ("hr", "HR", "hr"),
-    ("de", "DE", "de"),
-    ("el", "EL", "el"),
-    ("he", "עברית", "he"),
-    ("fr", "FR", "fr"),
-    ("it", "IT", "it"),
-    ("ja", "日本語", "ja"),
-    ("nl", "NL", "nl"),
-    ("ko", "한국어", "ko"),
-    ("pl", "PL", "pl"),
-    ("pt", "PT", "pt-BR"),
-    ("ru", "RU", "ru"),
-    ("ro", "RO", "ro"),
-    ("tr", "TR", "tr"),
-    ("sk", "SK", "sk"),
-    ("sv", "SV", "sv"),
-];
+/// The render languages. The site is English-only: one canonical face per
+/// page, no per-language subtrees, no switcher.
+pub const LANGS: [&str; 1] = ["en"];
 
 const MAIN: &str = "https://www.vidichain.com/";
 
@@ -75,9 +49,9 @@ fn table() -> &'static HashMap<String, HashMap<String, String>> {
     })
 }
 
-/// Fail loudly if a language is missing keys (the strip cycle renders all
-/// twenty-one faces every refresh — a partial dictionary must never publish a
-/// half-translated face).
+/// Fail loudly if the dictionary is incomplete (the strip cycle renders the
+/// English face every refresh — a partial dictionary must never publish a
+/// half-filled face).
 pub fn validate(lang: &str) -> Result<(), String> {
     let t = table();
     let Some(en) = t.get("en") else {
@@ -98,8 +72,8 @@ pub fn validate(lang: &str) -> Result<(), String> {
     }
 }
 
-/// Look up one string. Missing keys panic: a translated face must never fall
-/// back silently to English (that is how half-translated pages ship).
+/// Look up one string. Missing keys panic: a face must never fall back
+/// silently to an empty or placeholder string (that is how broken pages ship).
 pub fn s(lang: &str, key: &str) -> String {
     table()
         .get(lang)
@@ -143,64 +117,35 @@ pub fn tf(lang: &str, key: &str, vars: &[(&str, &str)]) -> String {
     fill(&s(lang, key), vars)
 }
 
-fn lang_prefix(lang: &str) -> &'static str {
-    match lang {
-        "en" => "",
-        "ar" => "ar/",
-        "id" => "id/",
-        "es" => "es/",
-        "zh" => "zh/",
-        "hr" => "hr/",
-        "de" => "de/",
-        "el" => "el/",
-        "he" => "he/",
-        "fr" => "fr/",
-        "it" => "it/",
-        "ja" => "ja/",
-        "nl" => "nl/",
-        "ko" => "ko/",
-        "pl" => "pl/",
-        "pt" => "pt/",
-        "ru" => "ru/",
-        "ro" => "ro/",
-        "tr" => "tr/",
-        "sk" => "sk/",
-        "sv" => "sv/",
-        _ => panic!("i18n: unknown language {lang}"),
+/// The lookup language. The site is English-only; any other request is a
+/// caller bug and fails loudly.
+fn only_english(lang: &str) {
+    if lang != "en" {
+        panic!("i18n: unknown language {lang} (the site is English-only)");
     }
 }
 
 pub fn html_lang(lang: &str) -> &'static str {
-    match lang {
-        "zh" => "zh-CN",
-        other => {
-            for (code, _, tag) in LANGBAR {
-                if code == other {
-                    return tag;
-                }
-            }
-            panic!("i18n: unknown language {lang}")
-        }
-    }
+    only_english(lang);
+    "en"
 }
 
-/// Right-to-left languages carry `dir="rtl"` on <html>; every other face
-/// renders without a dir attribute (the browser default is LTR).
+/// No face carries a dir attribute: English is LTR, the browser default.
 pub fn dir_attr(lang: &str) -> &'static str {
-    match lang {
-        "ar" | "he" => " dir=\"rtl\"",
-        _ => "",
-    }
+    only_english(lang);
+    ""
 }
 
-/// The marketing-site root for this language (brand link target).
+/// The marketing-site root (brand link target).
 pub fn brand_home(lang: &str) -> String {
-    format!("{MAIN}{}", lang_prefix(lang))
+    only_english(lang);
+    MAIN.to_string()
 }
 
 /// The eleven top-nav <a> lines: eight internal pages by their absolute
-/// marketing-site URL in this language, then the three subdomain faces.
+/// marketing-site URL, then the three subdomain faces.
 pub fn nav_items(lang: &str) -> String {
+    only_english(lang);
     let internal = [
         ("", "nav_home"),
         ("story.html", "nav_story"),
@@ -213,30 +158,21 @@ pub fn nav_items(lang: &str) -> String {
     ];
     let mut out = String::new();
     for (page, key) in internal {
-        out.push_str(&format!(
-            "      <a href=\"{MAIN}{}{page}\">{}</a>\n",
-            lang_prefix(lang),
-            s(lang, key)
-        ));
+        out.push_str(&format!("      <a href=\"{MAIN}{page}\">{}</a>\n", s(lang, key)));
     }
     for (base, key, cur) in [
         ("https://network.vidichain.com/", "nav_network", true),
         ("https://pool-net.vidichain.com/", "nav_pool", false),
         ("https://vidilab.vidichain.com/", "nav_lab", false),
     ] {
-        let href = if key == "nav_network" {
-            format!("{base}{}", lang_prefix(lang))
-        } else {
-            base.to_string()
-        };
         if cur {
             out.push_str(&format!(
-                "      <a class=\"on\" href=\"{href}\" aria-current=\"page\">{}</a>\n",
+                "      <a class=\"on\" href=\"{base}\" aria-current=\"page\">{}</a>\n",
                 s(lang, key)
             ));
         } else {
             out.push_str(&format!(
-                "      <a href=\"{href}\">{}</a>\n",
+                "      <a href=\"{base}\">{}</a>\n",
                 s(lang, key)
             ));
         }
@@ -244,55 +180,27 @@ pub fn nav_items(lang: &str) -> String {
     out
 }
 
-/// Language bar: twenty-one links inside the network site itself (this is
-/// the fix — the switcher used to point at the marketing site's language
-/// roots). `page` is "index" or "blocks".
-pub fn langbar(lang: &str, page: &str) -> String {
-    let mut out = String::new();
-    for (code, label, tag) in LANGBAR {
-        let href = match (code, page) {
-            ("en", "index") => "https://network.vidichain.com/".to_string(),
-            ("en", "blocks") => "https://network.vidichain.com/blocks.html".to_string(),
-            (l, "index") => format!("https://network.vidichain.com/{l}/"),
-            (l, "blocks") => format!("https://network.vidichain.com/{l}/blocks.html"),
-            _ => unreachable!(),
-        };
-        if code == lang {
-            out.push_str(&format!(
-                "        <a class=\"on\" href=\"{href}\" hreflang=\"{}\" lang=\"{tag}\" aria-current=\"true\">{label}</a>\n",
-                if code == "zh" { "zh-CN" } else { code }
-            ));
-        } else {
-            out.push_str(&format!(
-                "        <a href=\"{href}\" hreflang=\"{}\" lang=\"{tag}\">{label}</a>\n",
-                if code == "zh" { "zh-CN" } else { code }
-            ));
-        }
-    }
-    out
-}
-
-/// The four footer columns with translated headings and link labels.
+/// The four footer columns with their headings and link labels.
 pub fn foot_nav(lang: &str) -> String {
-    let p = lang_prefix(lang);
+    only_english(lang);
     let cols: [(&str, Vec<(String, &str)>); 4] = [
         (
             "foot_learn",
             vec![
-                (format!("{MAIN}{p}story.html"), "f_story"),
-                (format!("{MAIN}{p}why.html"), "f_why"),
-                (format!("{MAIN}{p}whitepaper.html"), "f_white"),
-                (format!("{MAIN}{p}verify.html"), "f_verify"),
-                (format!("{MAIN}{p}wordcloud.html"), "f_words"),
+                (format!("{MAIN}story.html"), "f_story"),
+                (format!("{MAIN}why.html"), "f_why"),
+                (format!("{MAIN}whitepaper.html"), "f_white"),
+                (format!("{MAIN}verify.html"), "f_verify"),
+                (format!("{MAIN}wordcloud.html"), "f_words"),
             ],
         ),
         (
             "foot_use",
             vec![
-                (format!("{MAIN}{p}start.html"), "f_start"),
-                (format!("{MAIN}{p}token.html"), "f_token"),
-                (format!("{MAIN}{p}params.html"), "f_params"),
-                (format!("{MAIN}{p}downloads.html"), "f_downloads"),
+                (format!("{MAIN}start.html"), "f_start"),
+                (format!("{MAIN}token.html"), "f_token"),
+                (format!("{MAIN}params.html"), "f_params"),
+                (format!("{MAIN}downloads.html"), "f_downloads"),
             ],
         ),
         (
@@ -301,16 +209,16 @@ pub fn foot_nav(lang: &str) -> String {
                 ("https://network.vidichain.com/".to_string(), "f_explorer"),
                 ("https://network.vidichain.com/conformance.html".to_string(), "f_conf"),
                 ("https://pool-net.vidichain.com/".to_string(), "f_pool"),
-                (format!("{MAIN}{p}dashboard.html"), "f_stats"),
+                (format!("{MAIN}dashboard.html"), "f_stats"),
             ],
         ),
         (
             "foot_launch",
             vec![
-                (format!("{MAIN}{p}countdown.html"), "f_launch"),
+                (format!("{MAIN}countdown.html"), "f_launch"),
                 ("https://vidilab.vidichain.com/packs/".to_string(), "f_packs"),
                 (format!("{MAIN}llms.txt"), "f_llms"),
-                ("https://github.com/vidichain/vidi".to_string(), "f_github"),
+                ("https://github.com/vidichain".to_string(), "f_github"),
                 ("https://discord.gg/9efzxwZrj".to_string(), "f_discord"),
                 ("https://x.com/vidichain".to_string(), "f_x"),
             ],
@@ -324,7 +232,7 @@ pub fn foot_nav(lang: &str) -> String {
         ));
         for (href, key) in links {
             let href = if key == "f_explorer" {
-                format!("https://network.vidichain.com/{p}")
+                "https://network.vidichain.com/".to_string()
             } else {
                 href
             };
@@ -351,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_language_covers_the_english_key_set() {
+    fn the_dictionary_covers_the_english_key_set() {
         for lang in LANGS {
             validate(lang).unwrap_or_else(|e| panic!("{e}"));
         }
@@ -368,12 +276,19 @@ mod tests {
 
     #[test]
     fn chrome_links_stay_inside_the_network_site() {
-        let lb = langbar("zh", "index");
-        assert!(lb.contains("https://network.vidichain.com/zh/"));
-        assert!(lb.contains("https://network.vidichain.com/"));
-        assert!(!lb.contains("www.vidichain.com/zh/"));
-        let nav = nav_items("zh");
-        assert!(nav.contains("https://www.vidichain.com/zh/story.html"));
-        assert!(nav.contains("https://network.vidichain.com/"));
+        let nav = nav_items("en");
+        assert!(nav.contains("https://www.vidichain.com/story.html"));
+        assert!(nav.contains("<a class=\"on\" href=\"https://network.vidichain.com/\""));
+        assert!(!nav.contains("www.vidichain.com/en/"));
+        assert!(!nav.contains("hreflang"), "no language switcher rides the nav");
+        let foot = foot_nav("en");
+        assert!(foot.contains("https://network.vidichain.com/"));
+        assert!(foot.contains("https://www.vidichain.com/story.html"));
+    }
+
+    #[test]
+    fn non_english_is_a_loud_caller_bug() {
+        let result = std::panic::catch_unwind(|| html_lang("zh"));
+        assert!(result.is_err(), "a retired language must fail loudly");
     }
 }

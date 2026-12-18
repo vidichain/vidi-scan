@@ -1,15 +1,16 @@
-//! vidi-scan — static zero-JS block-explorer snapshot for the VIDI testnet.
+//! vidi-scan — static zero-JS block-explorer snapshot for the VIDI mainnet.
 //!
 //!   vidi-scan <ledger> [--out <index.html>] [--blocks-out <blocks.html>]
 //!                     [--pool-stats <stats.json>]
-//!   vidi-scan <ledger> --langs-out <dir>          # index faces, 21 languages
-//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks faces, 21 languages
+//!   vidi-scan <ledger> --langs-out <dir>          # index face (English)
+//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks face (English)
 //!
-//! Localized faces (red line 4): `--langs-out` writes `<dir>/index.html` (en)
-//! plus `<dir>/<lang>/index.html` for the other twenty languages; the blocks
-//! face mirrors that tree. The language bar on every face points inside this
-//! site. English is canonical (`src/i18n.json`); all twenty-one dictionaries
-//! are validated at startup — a missing key aborts the render.
+//! The site is English-only: `--langs-out` writes the single
+//! `<dir>/index.html` face and `--blocks-langs-out` writes the single
+//! `<dir>/blocks.html` face — no per-language subtrees, no language bar.
+//! The flag names stay because the deployment's strip cycle calls them.
+//! English is canonical (`src/i18n.json`); the dictionary is validated at
+//! startup — a missing key aborts the render.
 //!
 //! Reads a chain ledger export (one JSON row per line) and renders a
 //! self-contained HTML page — no JavaScript, no external assets:
@@ -21,6 +22,12 @@
 //! - **emission conservation (v0.3, coinbase face)**: the per-height emission
 //!   `coinbase_for(h)` is replayed into the native `StateV03` escrow
 //!   projection and the conservation identity is checked fail-closed.
+//!   Full-body rows (VLDG records, face rows) hand the gated settlement the
+//!   block's real duty face (parent hash + the block's vouch entries — at a
+//!   window-batched height the duty set resolves through a replay-local
+//!   claim table rebuilt from the stream, exactly as the node commits it)
+//!   and the identity counts the stake gate's burns; body-less rows (flat
+//!   exports, head-only records) are refused at gated heights.
 //!   Scope note (fees active): this face audits the EMISSION
 //!   schedule — the replay intentionally excludes transaction bodies, so
 //!   the fee burn does not enter it. The exact circulating-supply
@@ -53,11 +60,12 @@
 mod i18n;
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use tnet_core::gov::gov_active_at;
-use tnet_core::state_v03::{state_root_v03, StateV03};
+use tnet_core::state_v03::{state_root_v03, BlockDuty, StateV03};
 use tnet_core::tx::hex_to_bytes;
-use tnet_core::v03::{self, BlockV03};
+use tnet_core::v03::{self, BlockV03, VouchClaimRecordV03, VouchClaimTableV03};
 use tnet_core::{RETARGET2_HEIGHT, REWARD_ATOMS};
 
 fn main() {
@@ -72,9 +80,9 @@ fn main() {
     let mut out: Option<String> = None;
     let mut pool_stats_path: Option<String> = None;
     let mut blocks_out: Option<String> = None;
-    // Localized faces (red line 4): one directory tree carrying index.html and
-    // blocks.html at the root (en) plus <lang>/index.html and <lang>/blocks.html
-    // for the other seven languages, all rendered from one ledger parse.
+    // English-only faces: one directory carrying index.html and blocks.html
+    // at the root, both rendered from one ledger parse. The flag names keep
+    // the deployment's calling contract; the per-language subtrees are gone.
     let mut langs_out: Option<String> = None;
     let mut blocks_langs_out: Option<String> = None;
     let mut it = args.iter();
@@ -216,20 +224,13 @@ fn main() {
             stats.container_label(),
         );
     }
-    // Localized index faces: root = en, <lang>/ = the seven derived languages.
+    // The English-only index face: one file at the directory root — no
+    // per-language subtree is ever created.
     if let Some(dir) = &langs_out {
         fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
-        for lang in i18n::LANGS {
-            let dst = if lang == "en" {
-                format!("{dir}/index.html")
-            } else {
-                let sub = format!("{dir}/{lang}");
-                fs::create_dir_all(&sub).unwrap_or_else(|e| die(&format!("mkdir {sub}: {e}")));
-                format!("{sub}/index.html")
-            };
-            let page = render(&stats, &rows, &unver, &anchor, pool.as_ref(), lang);
-            fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
-        }
+        let dst = format!("{dir}/index.html");
+        let page = render(&stats, &rows, &unver, &anchor, pool.as_ref(), "en");
+        fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
         println!(
             "langs index written: dir={} langs={} height={}",
             dir,
@@ -251,19 +252,12 @@ fn main() {
                 bp, stats.height_max,
             );
         }
+        // The English-only blocks face: one file at the directory root.
         if let Some(dir) = &blocks_langs_out {
             fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
-            for lang in i18n::LANGS {
-                let dst = if lang == "en" {
-                    format!("{dir}/blocks.html")
-                } else {
-                    let sub = format!("{dir}/{lang}");
-                    fs::create_dir_all(&sub).unwrap_or_else(|e| die(&format!("mkdir {sub}: {e}")));
-                    format!("{sub}/blocks.html")
-                };
-                let page = render_blocks(&text, &stats, lang);
-                fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
-            }
+            let dst = format!("{dir}/blocks.html");
+            let page = render_blocks(&text, &stats, "en");
+            fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
             println!(
                 "langs blocks written: dir={} langs={} tip={}",
                 dir,
@@ -323,6 +317,54 @@ struct Row {
     /// scan verifies NO governance semantics — the acceptance authority is
     /// the node's state machine (replayed by vidi-verify / vidi-index).
     gov: Option<u32>,
+    /// v0.3 duty face for the gated conservation replay: the header's
+    /// parent hash (the duty roster's draw seed). None on the v0.2 legacy
+    /// path (excluded from the replay) and when a flat row's `prev` is not
+    /// valid 32-byte hex.
+    prev_hash: Option<[u8; 32]>,
+    /// v0.3 duty face: the block body's carried vouch entries (duty
+    /// credit). None means the row carries NO BODY (flat export rows,
+    /// head-only records) — not the same as an empty entry set, which a
+    /// full-body row at an activated height legitimately carries when no
+    /// vouches were included. scan verifies NO signatures: the entries ride
+    /// the ledger exactly as the node accepted them, in the LIGHT form (the
+    /// 4.6KB ML-DSA signature never rides a row — the fields below are the
+    /// claim-table and duty-resolver inputs).
+    vouch_entries: Option<Vec<RowVouchEntry>>,
+}
+
+/// One vouch entry as the scan replay sees it — the dual-form face of the
+/// window-batch redesign, stripped to exactly what the claim-table rebuild
+/// and the duty resolver read. `Full` keeps the fields the claim digest
+/// binds (a first sighting installs its record from them); `Ref` is the
+/// 97-byte window reference verbatim (signer, anchor hash, claim digest).
+/// The acceptance authority is the node (replayed with full verification by
+/// vidi-index / vidi-verify): scan resolves the DUTY SET only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowVouchEntry {
+    Full {
+        signer: [u8; 33],
+        /// the claim's anchor block hash (the FULL face's `block_hash`)
+        anchor_hash: [u8; 32],
+        work_nonce: [u8; 32],
+        work_logits: [u8; 32],
+    },
+    /// a reference entry rides a body verbatim once the dual-form body is
+    /// live (batch-active decode admits it); batch replay tests also
+    /// construct it directly.
+    Ref {
+        signer: [u8; 33],
+        anchor_hash: [u8; 32],
+        claim_digest: [u8; 32],
+    },
+}
+
+impl RowVouchEntry {
+    fn signer(&self) -> &[u8; 33] {
+        match self {
+            RowVouchEntry::Full { signer, .. } | RowVouchEntry::Ref { signer, .. } => signer,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -549,6 +591,29 @@ fn v03_row_checks(
         anchor_ok,
         vouched,
         gov,
+        prev_hash: Some(h.prev),
+        // the body's carried entries verbatim (Full claims keep their
+        // digest-bound fields, the 4.6KB sig is dropped — scan never
+        // verifies it; Refs ride as decoded)
+        vouch_entries: Some(
+            b.body
+                .vouches
+                .iter()
+                .map(|e| match e {
+                    v03::VouchEntryV03::Full(v) => RowVouchEntry::Full {
+                        signer: v.signer,
+                        anchor_hash: v.block_hash,
+                        work_nonce: v.work_nonce,
+                        work_logits: v.work_logits,
+                    },
+                    v03::VouchEntryV03::Ref(r) => RowVouchEntry::Ref {
+                        signer: r.signer,
+                        anchor_hash: r.anchor_hash,
+                        claim_digest: r.claim_digest,
+                    },
+                })
+                .collect(),
+        ),
     })
 }
 
@@ -595,6 +660,18 @@ fn parse_v03_flat_row(v: &Value, line_no: usize, anchor: &[u8; 32]) -> Parsed {
     } else {
         None
     };
+    // duty face: the flat export carries the parent hash but NO body — the
+    // vouch entries are honestly absent. At/after the stake-gate (or
+    // window-batch) activation height the gated replay refuses such rows
+    // (fail-closed) instead of settling a duty face the row cannot name.
+    let prev_hash = match v["prev"].as_str().and_then(|p| hex_to_bytes(p).ok()) {
+        Some(p) if p.len() == 32 => {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&p);
+            Some(a)
+        }
+        _ => None,
+    };
     let vouched = if v03::vouches_active_at(height) {
         Some(v["vouches_count"].as_u64().unwrap_or(0) > 0)
     } else {
@@ -615,6 +692,8 @@ fn parse_v03_flat_row(v: &Value, line_no: usize, anchor: &[u8; 32]) -> Parsed {
         anchor_ok,
         vouched,
         gov: None,
+        prev_hash,
+        vouch_entries: None,
     })
 }
 
@@ -671,6 +750,8 @@ fn parse_v02_row(v: &Value, line_no: usize) -> Parsed {
         anchor_ok: None,
         vouched: None,
         gov: None,
+        prev_hash: None,
+        vouch_entries: None,
     })
 }
 
@@ -817,6 +898,8 @@ fn head_row_checks(
         anchor_ok,
         vouched,
         gov: None, // honestly absent: a head-only record carries no txs
+        prev_hash: Some(h.prev),
+        vouch_entries: None, // honestly absent: a head-only record carries no body
     })
 }
 
@@ -830,17 +913,133 @@ fn head_row_checks(
 /// included) live in vidi-verify — the emission-vs-escrow identity is
 /// independent of them, and the replay here intentionally carries empty bodies
 /// (base_fee 0), so the fee era changes nothing on this face.
+///
+/// Duty face (stake gate, `v03::STAKE_GATE_ACTIVATION_HEIGHT`): rows decoded
+/// from full block bodies (VLDG records, face rows) hand the gated settlement
+/// the header's parent hash and the body's vouch entries — the same duty face
+/// vidi-index replays with. Rows without a body (flat export rows, head-only
+/// records) cannot name their duty face: at/after the activation height they
+/// are REFUSED fail-closed instead of settling a duty_log the chain never
+/// reached (below the activation height the duty branch is dead and the empty
+/// face is bit-identical to the pre-gate replay). The gate burns every
+/// un-earned stake slice into `burned`; the global identity below counts it.
+///
+/// Window-batched duty face (B5, `v03::VOUCH_BATCH_ACTIVATION_HEIGHT`): from
+/// the batch activation height on the duty set is no longer the flat carried
+/// signer list — it resolves through a replay-local verified-claim table
+/// rebuilt from the block stream (first sightings install at the block's
+/// commit, window references resolve against the table with bound signer and
+/// anchor, a duplicate full-form re-carry of a TABLED claim is tolerated with
+/// zero seeds). scan verifies NO signatures: the acceptance authority is the
+/// node, replayed with full verification by vidi-index / vidi-verify — this
+/// face resolves the duty set the settled roster scored. While the batch gate
+/// ships `None` the resolver is dormant at every height and the legacy face
+/// is byte-identical to the pre-batch replay.
 fn v03_conservation(rows: &[Row]) -> Result<(), String> {
+    v03_conservation_gated(rows, v03::VOUCH_BATCH_ACTIVATION_HEIGHT)
+}
+
+/// The injectable seam of [`v03_conservation`] (the `*_from` two-branch
+/// convention): `batch_activation` overrides the shipped gate so the
+/// window-batched duty path is end-to-end testable while the shipped constant
+/// is `None`. Production passes the shipped constant unchanged.
+fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result<(), String> {
+    let batch_active = |h: u64| v03::vouch_batch_active_from(batch_activation, h);
     let mut st = StateV03::default();
     let mut emission = 0u128;
+    // The window-batched replay state: the claim table is a DERIVED CACHE of
+    // the walked block stream — never consensus state — rebuilt in lock step
+    // exactly as the node commits (first sightings install at the block's
+    // commit point; `retain_in_window` trims expired anchors). The prev-link
+    // spine feeds the K walk; the genesis anchor is resolved lazily so the
+    // pre-batch path (every shipped height) never touches it.
+    let mut claim_table = VouchClaimTableV03::new();
+    let mut spine: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+    let mut genesis_anchor_cache: Option<[u8; 32]> = None;
     for r in rows.iter().filter(|r| r.ver == Ver::V03) {
         let miner = match r.miner_addr {
             Some(a) => a,
             None => return Err(format!("v0.3 row h={} lost its miner identity", r.height)),
         };
+        // spine feed for the walk: the row's recomputed block hash per height
+        // (a flat row's junk `hash` field simply leaves a gap — the walk then
+        // refuses fail-closed instead of guessing)
+        if let Ok(hb) = hex_to_bytes(&r.block_hash) {
+            if hb.len() == 32 {
+                let mut bh = [0u8; 32];
+                bh.copy_from_slice(&hb);
+                spine.insert(r.height, bh);
+            }
+        }
+        let mut anchor_cache = genesis_anchor_cache;
+        let mut hash_at = |hh: u64| -> Option<[u8; 32]> {
+            if hh == 0 {
+                if anchor_cache.is_none() {
+                    anchor_cache = v03::genesis_anchor().ok();
+                }
+                anchor_cache
+            } else {
+                spine.get(&hh).copied()
+            }
+        };
+        // A gated height with no body has no duty face: refuse rather than
+        // seed the roster / credit the duty with values the row never carried
+        // (the batch gate needs the body for the same reason: the claim table
+        // cannot be rebuilt from rows that name no entries). The refusal is
+        // one channel for both gates — the stake gate and the window batch.
+        let gated = v03::stake_gate_active_at(r.height) || batch_active(r.height);
+        let entries: &[RowVouchEntry] = r.vouch_entries.as_deref().unwrap_or(&[]);
+        if gated && (r.vouch_entries.is_none() || r.prev_hash.is_none()) {
+            return Err(format!(
+                "h={}: stake-gate active but this row carries no block body (flat export row or head-only record) — the gated duty replay needs the parent hash and the body's vouch entries; feed a full-body ledger (VLDG records or face rows)",
+                r.height
+            ));
+        }
+        // The duty face: at a batch-active height it resolves through the
+        // claim table and the K prev-link walk (the pairs are the Phase 1
+        // duty interface — (signer, anchor_height)); every other height keeps
+        // the byte-identical legacy face (the carried signers as-is; a REF
+        // entry cannot exist there — decode refuses it — and a hand-built row
+        // naming one is refused fail-closed).
+        let duty_pairs: Vec<([u8; 33], u64)> = if batch_active(r.height) {
+            let (pairs, _deferred) = resolve_batch_duty(
+                r.height,
+                entries,
+                &mut claim_table,
+                &mut hash_at,
+                v03::vouch_window_from(batch_activation, r.height),
+            )?;
+            pairs
+        } else {
+            for e in entries {
+                if let RowVouchEntry::Ref { .. } = e {
+                    return Err(format!(
+                        "h={}: ref-form vouch entry is fail-closed before the batch activation height",
+                        r.height
+                    ));
+                }
+            }
+            // legacy flats carry the implicit d=1 anchor (acceptance already
+            // window-checked them; the pair shape just wraps them)
+            entries
+                .iter()
+                .map(|e| (*e.signer(), r.height.saturating_sub(1)))
+                .collect()
+        };
+        genesis_anchor_cache = anchor_cache;
         let (m, s) = v03::coinbase_for(r.height);
         emission += m as u128 + s as u128;
-        st.advance_block_v03(r.height, miner, &[], 0, &[])?;
+        st.advance_block_v03_duty(
+            r.height,
+            miner,
+            &[],
+            0,
+            &[],
+            &BlockDuty {
+                prev_hash: r.prev_hash.unwrap_or([0u8; 32]),
+                vouches: &duty_pairs,
+            },
+        )?;
     }
     if emission == 0 {
         return Ok(()); // pure v0.2 export: nothing to replay
@@ -854,7 +1053,9 @@ fn v03_conservation(rows: &[Row]) -> Result<(), String> {
     }
     // Balance + escrow identity over the replayed projection: everything the
     // emission created sits in balances / locked / unlocking / pool / escrow
-    // (outstanding) or has been burned — nothing else.
+    // (outstanding) or has been burned — the escrow window burn
+    // (`escrow_burned`) and, from the stake-gate activation height, the
+    // gate's burn of every un-earned stake slice (`burned`). Nothing else.
     let outstanding: u64 = st
         .escrow
         .values()
@@ -866,11 +1067,169 @@ fn v03_conservation(rows: &[Row]) -> Result<(), String> {
         + st.unlocking.iter().map(|(_, a, _)| a).sum::<u64>() as u128
         + st.pool as u128
         + outstanding as u128
-        + st.escrow_burned as u128;
+        + st.escrow_burned as u128
+        + st.burned as u128;
     if held != emission {
         return Err(format!("held supply {held} != emitted {emission}"));
     }
     Ok(())
+}
+
+/// The window-batched duty resolver for the conservation replay — the SAME
+/// walk/table discipline as tnet-core's `check_vouch_entry_batch` — MINUS
+/// the signature/registry legs (scan verifies NO signatures; the acceptance
+/// authority is the node, replayed by vidi-index / vidi-verify — this face
+/// only needs the duty set the settled roster scored) — and WITH the
+/// checker's forward-cap split (Phase 4: the cap is the checker's OWN
+/// semantics, so this mirror reproduces the identical outcome or the
+/// chain's duty face diverges). Rules, each fail-closed, in check order:
+/// 1. at most `MAX_VOUCHES` entries, no signer twice;
+/// 2. per entry the anchor resolves by walking prev-hash links up to
+///    `window_k` deep through `hash_at` — `1 <= height - anchor_height <=
+///    window_k` is enforced by the walk itself; no hit is the typed
+///    "claim anchor not within the K window" refusal (BEFORE any table
+///    access — an expired or orphaned claim never touches the index);
+/// 3. Full: the claim digest binds the face fields; TABLED digest → a
+///    tolerated duplicate sighting (Ref semantics, zero seeds — the ruled
+///    duplicate-Full tolerance); untabled → a first sighting, subject to
+///    the forward cap: only the FIRST
+///    [`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`] fresh sightings of the
+///    body (body order) install at the COMMIT point (after the whole body
+///    resolved, so a reference inside the same body can never resolve a
+///    claim first sighted in that same body — the node's commit
+///    discipline) and earn their duty pair; the overflow is the DEFERRED
+///    tail — zero seeds, zero duty (committee-backed or nothing), the
+///    digest stays OUT of the table so later bodies re-present it, exactly
+///    the checker's outcome;
+/// 4. Ref: the table record must exist ("claim reference unknown"), and the
+///    entry's signer AND anchor must equal the record's (bound-signer /
+///    bound-anchor enforcement — a copied digest under a different signer is
+///    a typed reject, never a re-credit). A Ref can never name a deferred
+///    claim (the node's live face requires a table hit), so the cap cannot
+///    orphan one.
+///
+/// The output: the pairs `(signer, anchor_height)` per FORWARDED carried
+/// entry in body order — the Phase 1 duty interface — plus the deferred
+/// digests in body order (the cross-face parity test pins this exact
+/// split). Every refusal names the height and the reason.
+fn resolve_batch_duty(
+    height: u64,
+    entries: &[RowVouchEntry],
+    table: &mut VouchClaimTableV03,
+    hash_at: &mut dyn FnMut(u64) -> Option<[u8; 32]>,
+    window_k: u64,
+) -> Result<(Vec<([u8; 33], u64)>, Vec<[u8; 32]>), String> {
+    if entries.len() > v03::MAX_VOUCHES {
+        return Err(format!(
+            "h={height}: vouches {} exceed MAX_VOUCHES={}",
+            entries.len(),
+            v03::MAX_VOUCHES
+        ));
+    }
+    let mut seen: std::collections::HashSet<[u8; 33]> = std::collections::HashSet::new();
+    // one pair per forwarded entry, body order — a deferred entry's pair
+    // stays None at the loop (committee-backed or nothing), so the output
+    // is exactly the forwarded subset, the checker's own split
+    let mut all_pairs: Vec<([u8; 33], u64)> = Vec::with_capacity(entries.len());
+    let mut deferred: Vec<[u8; 32]> = Vec::new();
+    // first sightings wait for the commit point: nothing installs until the
+    // WHOLE body resolved
+    let mut committed_sightings: Vec<VouchClaimRecordV03> = Vec::new();
+    let mut committed_digests: Vec<[u8; 32]> = Vec::new();
+    // fresh sightings so far in this body — the cap counts these in body
+    // order, tabled duplicates and refs never consume one
+    let mut fresh_seen = 0usize;
+    for e in entries.iter() {
+        if !seen.insert(*e.signer()) {
+            return Err(format!("h={height}: duplicate vouch signer"));
+        }
+        // window FIRST, table NEVER before it: the anchor must resolve
+        // within window_k steps of prev-hash links, else typed refusal
+        let mut anchor_height: Option<u64> = None;
+        for d in 1..=window_k {
+            if height < d {
+                break; // height - d underflows: that ancestor does not exist
+            }
+            let anchor_hash = match e {
+                RowVouchEntry::Full { anchor_hash, .. } => *anchor_hash,
+                RowVouchEntry::Ref { anchor_hash, .. } => *anchor_hash,
+            };
+            if hash_at(height - d) == Some(anchor_hash) {
+                anchor_height = Some(height - d);
+                break;
+            }
+        }
+        let anchor_height = anchor_height.ok_or_else(|| {
+            format!("h={height}: claim anchor not within the K window (walked {window_k} prev links)")
+        })?;
+        // every entry earns its pair UNLESS it is a deferred fresh sighting
+        let mut pair = Some((*e.signer(), anchor_height));
+        match e {
+            RowVouchEntry::Full {
+                signer,
+                anchor_hash,
+                work_nonce,
+                work_logits,
+            } => {
+                let digest = v03::claim_digest_v03(signer, anchor_hash, work_nonce, work_logits);
+                if !table.contains(&digest) {
+                    if fresh_seen < v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST {
+                        fresh_seen += 1;
+                        committed_sightings.push(VouchClaimRecordV03 {
+                            signer: *signer,
+                            anchor_hash: *anchor_hash,
+                            anchor_height,
+                            first_seen_height: height,
+                        });
+                        committed_digests.push(digest);
+                    } else {
+                        // the deferred tail: no install (the digest stays
+                        // out of the table so later bodies re-present it
+                        // as a first sighting), no duty pair
+                        deferred.push(digest);
+                        pair = None;
+                    }
+                }
+                // else: tolerated duplicate full-form re-carry of a TABLED
+                // claim — Ref semantics, zero seeds (template-race tolerance)
+            }
+            RowVouchEntry::Ref {
+                signer,
+                anchor_hash,
+                claim_digest,
+            } => {
+                let record = table.get(claim_digest).ok_or_else(|| {
+                    format!(
+                        "h={height}: claim reference unknown (no verified first sighting)"
+                    )
+                })?;
+                if record.signer != *signer {
+                    return Err(format!(
+                        "h={height}: claim reference signer mismatch (bound-signer violation)"
+                    ));
+                }
+                if record.anchor_hash != *anchor_hash || record.anchor_height != anchor_height {
+                    return Err(format!(
+                        "h={height}: claim reference anchor mismatch (bound-anchor violation)"
+                    ));
+                }
+            }
+        }
+        if let Some(p) = pair {
+            all_pairs.push(p);
+        }
+    }
+    // the commit point: the body resolved — the FORWARDED first sightings
+    // install exactly as the node commits them (the deferred tail does
+    // NOT — the digest stays untabled), then the expired-anchor trim runs
+    for (digest, record) in committed_digests.into_iter().zip(committed_sightings) {
+        table.insert(digest, record);
+    }
+    table.retain_in_window(height);
+    // the pairs were already filtered at the loop (a deferred entry's
+    // `pair` stayed None — committee-backed or nothing), so all_pairs IS
+    // the forwarded subset in body order
+    Ok((all_pairs, deferred))
 }
 
 // ---------------- aggregation ----------------
@@ -1403,7 +1762,19 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ("b_strap2", &i18n::s(lang, "b_strap2")),
             ("b_summary", &i18n::s(lang, "b_summary")),
             ("b_mainnet", &i18n::s(lang, "b_mainnet")),
-            ("b_mainnet_state", &i18n::s(lang, "b_mainnet_state")),
+            // genesis-day state face: the link text derives from the rendered
+            // tip — height 0 (pre-genesis) keeps the "not launched yet" face,
+            // any landed block flips to the live face. Static dictionary, no
+            // clock: the strip cycle re-renders from the ledger, so the face
+            // is always consistent with the blocks shown on the same page.
+            (
+                "b_mainnet_state",
+                &if stats.height_max > 0 {
+                    i18n::s(lang, "b_mainnet_live")
+                } else {
+                    i18n::s(lang, "b_mainnet_state")
+                },
+            ),
             ("b_api", &i18n::s(lang, "b_api")),
             ("b_rows", &i18n::s(lang, "b_rows")),
             ("b_raw", &i18n::s(lang, "b_raw")),
@@ -1414,7 +1785,6 @@ fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
             ("strap1", &i18n::s(lang, "strap1")),
             ("nav_aria", &i18n::s(lang, "nav_aria")),
             ("nav_items", &i18n::nav_items(lang)),
-            ("langbar", &i18n::langbar(lang, "blocks")),
             ("foot_aria", &i18n::s(lang, "foot_aria")),
             ("foot_nav", &i18n::foot_nav(lang)),
             ("brand_home", &i18n::brand_home(lang)),
@@ -1583,7 +1953,7 @@ fn render(
             };
             format!(
                 "<tr><td>{}…</td><td>{}</td><td>{share:.1}%</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                short(&m.miner),
+                html_esc(&short(&m.miner)),
                 m.blocks,
                 m.first_h,
                 m.last_h,
@@ -1626,10 +1996,10 @@ fn render(
                 utc(r.ts),
                 r.bits,
                 work_of(r.bits),
-                short(&r.miner),
+                html_esc(&short(&r.miner)),
                 r.toks,
                 gpu,
-                hash,
+                html_esc(&hash),
                 vouch,
                 gov
             )
@@ -1677,8 +2047,8 @@ fn render(
             &[
                 ("h", &r.height.to_string()),
                 ("t", &utc(r.ts)),
-                ("m", &short(&r.miner)),
-                ("x", &hash),
+                ("m", &html_esc(&short(&r.miner))),
+                ("x", &html_esc(&hash)),
                 (
                     "g",
                     &i18n::s(lang, if r.gpu_verified { "i_gpu_verified" } else { "i_verified" }),
@@ -1921,7 +2291,6 @@ fn render(
             ("brand_home", &i18n::brand_home(lang)),
             ("nav_aria", &i18n::s(lang, "nav_aria")),
             ("nav_items", &i18n::nav_items(lang)),
-            ("langbar", &i18n::langbar(lang, "index")),
             ("strap1", &i18n::s(lang, "strap1")),
             ("strap2", &i18n::s(lang, "strap2")),
             ("i_h1", &i18n::s(lang, "i_h1")),
@@ -2067,7 +2436,7 @@ mod tests {
         std::fs::write(path, out).expect("write fixture");
     }
 
-    /// Dev helper: dump every language face to VIDI_SCAN_DUMP/<lang>/ for a
+    /// Dev helper: dump the English index face to VIDI_SCAN_DUMP/ for a
     /// visual pass (ignored by default; no-op when the env var is unset).
     #[test]
     #[ignore]
@@ -2082,60 +2451,82 @@ mod tests {
             false,
             &v03::encode_block_v03(&b).unwrap(),
         );
-        for lang in i18n::LANGS {
-            let mut rows = Vec::new();
-            let mut unver = Vec::new();
-            walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
-            let mut stats = aggregate(&rows);
-            stats.container = Container::Vldg;
-            let html = render(&stats, &rows, &unver, &a, None, lang);
-            let d = if lang == "en" {
-                std::path::PathBuf::from(&dir)
-            } else {
-                std::path::Path::new(&dir).join(lang)
-            };
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("index.html"), html).unwrap();
-        }
+        let mut rows = Vec::new();
+        let mut unver = Vec::new();
+        walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
+        let mut stats = aggregate(&rows);
+        stats.container = Container::Vldg;
+        let html = render(&stats, &rows, &unver, &a, None, "en");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("index.html"), html).unwrap();
     }
 
-    /// The blocks face carries the same twenty-one languages; every label and
-    /// the per-block disclosure template must localize and the language bar
-    /// must stay on this site.
+    /// The blocks face renders the single English face: html lang en,
+    /// English labels, and no language bar or per-language link anywhere
+    /// (the switcher and its subtrees are retired).
     #[test]
-    fn blocks_face_renders_all_languages() {
+    fn blocks_face_renders_english_only() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
         let stats = aggregate(&[]);
-        for lang in i18n::LANGS {
-            let html = render_blocks(line, &stats, lang);
-            assert!(
-                html.contains(&format!(
-                    "<html lang=\"{}\"{}>",
-                    i18n::html_lang(lang),
-                    i18n::dir_attr(lang)
-                )),
-                "{lang}: blocks html lang"
-            );
-            assert!(!html.contains("{b_"), "{lang}: unfilled blocks token");
-            assert!(!html.contains("{i_"), "{lang}: unfilled i18n token");
-            assert!(
-                html.contains(&i18n::s(lang, "b_d_height")),
-                "{lang}: localized detail label"
-            );
-            let own = if lang == "en" {
-                "https://network.vidichain.com/blocks.html\" hreflang=\"en\"".to_string()
-            } else {
-                format!("https://network.vidichain.com/{lang}/blocks.html\" hreflang=")
-            };
-            assert!(html.contains(&own), "{lang}: blocks language bar stays on the network site");
-        }
+        let html = render_blocks(line, &stats, "en");
+        assert!(html.contains("<html lang=\"en\">"), "blocks html lang");
+        assert!(!html.contains("{b_"), "unfilled blocks token");
+        assert!(!html.contains("{i_"), "unfilled i18n token");
+        assert!(
+            html.contains(&i18n::s("en", "b_d_height")),
+            "the English detail label is present"
+        );
+        assert!(!html.contains("hreflang"), "no language bar rides the face");
+        assert!(!html.contains("/ar/"), "no per-language subtree link");
     }
 
-    /// Red line 4: every language renders its own face — localized html lang,
-    /// translated labels, and a language bar that stays inside the network
-    /// site (the old switcher sent readers to the marketing homepage).
+    /// The genesis-day mainnet-state link flips on the rendered tip, not a
+    /// clock: height 0 (nothing landed) keeps the not-launched face, any
+    /// landed block (height_max > 0) flips to the live key. Same page, same
+    /// binary — the strip cycle re-renders from the ledger, so the link text
+    /// is always consistent with the blocks the page shows.
     #[test]
-    fn every_language_face_renders_localized() {
+    fn blocks_mainnet_state_derives_from_the_rendered_tip() {
+        let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
+        let empty = aggregate(&[]);
+        let html_pre = render_blocks(line, &empty, "en");
+        assert!(
+            html_pre.contains(&format!(
+                "mainnet.html\">{}</a>",
+                i18n::s("en", "b_mainnet_state")
+            )),
+            "tip 0 keeps the not-launched face"
+        );
+        assert!(
+            !html_pre.contains(&format!(
+                "mainnet.html\">{}</a>",
+                i18n::s("en", "b_mainnet_live")
+            )),
+            "tip 0 must not claim the chain is live"
+        );
+        let mut landed = aggregate(&[]);
+        landed.height_max = 1;
+        let html_live = render_blocks(line, &landed, "en");
+        assert!(
+            html_live.contains(&format!(
+                "mainnet.html\">{}</a>",
+                i18n::s("en", "b_mainnet_live")
+            )),
+            "a landed block flips the face to live"
+        );
+        assert!(
+            !html_live.contains(&format!(
+                "mainnet.html\">{}</a>",
+                i18n::s("en", "b_mainnet_state")
+            )),
+            "the live face must not say not-launched"
+        );
+    }
+
+    /// The index face renders the single English face: html lang en,
+    /// English labels, and no language bar or per-language link anywhere.
+    #[test]
+    fn index_face_renders_english_only() {
         let a = anchor();
         let b = mk_block(1, a, 1_700_000_100, fixed_addr(0x44));
         let vldg = tnet_core::ledger_vldg::encode_record(
@@ -2143,34 +2534,21 @@ mod tests {
             false,
             &v03::encode_block_v03(&b).unwrap(),
         );
-        for lang in i18n::LANGS {
-            let mut rows = Vec::new();
-            let mut unver = Vec::new();
-            walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
-            let mut stats = aggregate(&rows);
-            stats.container = Container::Vldg;
-            let html = render(&stats, &rows, &unver, &a, None, lang);
-            assert!(
-                html.contains(&format!(
-                    "<html lang=\"{}\"{}>",
-                    i18n::html_lang(lang),
-                    i18n::dir_attr(lang)
-                )),
-                "{lang}: html lang attribute"
-            );
-            assert!(!html.contains("{i_"), "{lang}: unfilled i18n token");
-            assert!(!html.contains("{b_"), "{lang}: unfilled blocks token");
-            let own_bar = if lang == "en" {
-                "https://network.vidichain.com/\" hreflang=\"en\"".to_string()
-            } else {
-                format!("https://network.vidichain.com/{lang}/\" hreflang=")
-            };
-            assert!(html.contains(&own_bar), "{lang}: language bar stays on the network site");
-            assert!(
-                html.contains(&i18n::s(lang, "i_th_height")),
-                "{lang}: a localized label is present"
-            );
-        }
+        let mut rows = Vec::new();
+        let mut unver = Vec::new();
+        walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
+        let mut stats = aggregate(&rows);
+        stats.container = Container::Vldg;
+        let html = render(&stats, &rows, &unver, &a, None, "en");
+        assert!(html.contains("<html lang=\"en\">"), "html lang attribute");
+        assert!(!html.contains("{i_"), "unfilled i18n token");
+        assert!(!html.contains("{b_"), "unfilled blocks token");
+        assert!(!html.contains("hreflang"), "no language bar rides the face");
+        assert!(!html.contains("/ar/"), "no per-language subtree link");
+        assert!(
+            html.contains(&i18n::s("en", "i_th_height")),
+            "an English label is present"
+        );
     }
 
     /// The pool face renders the pool's own stats reply — per-miner
@@ -2218,7 +2596,7 @@ mod tests {
 
     // The state tree gained the GovParams leaves, so the genesis header's
     // state_root moved; the anchor below is the post-change value.
-    const ANCHOR_HEX: &str = "7b222f342bdc5cef40eec1347ec3259da39537eb3230d1a20f77227d0d2f1db0";
+    const ANCHOR_HEX: &str = "6eb7f8a6602e234e8c6d2ac5aa9d3aea2501dd8014fd9fcd9f1371d28d91ec36";
 
     fn anchor() -> [u8; 32] {
         v03::genesis_anchor().unwrap()
@@ -2286,6 +2664,8 @@ mod tests {
             anchor_ok: None,
             vouched: None,
             gov: None,
+            prev_hash: None,
+            vouch_entries: None,
         }
     }
 
@@ -2428,6 +2808,620 @@ mod tests {
         assert_eq!(s.supply_m + s.supply_s, emission);
     }
 
+    // ---------------- stake-gate duty face (conservation replay) ----------------
+
+    /// The rows' carried entry signers in order — the mechanical projection
+    /// the pre-batch assertions judge (the entries' other fields belong to
+    /// the batch resolver tests below).
+    fn entry_signers(row: &Row) -> Option<Vec<[u8; 33]>> {
+        row.vouch_entries
+            .as_ref()
+            .map(|es| es.iter().map(|e| *e.signer()).collect())
+    }
+
+    /// Hand-built v0.3 row for replay-only tests: the conservation replay
+    /// reads ver / height / miner_addr / prev_hash / vouch_entries and
+    /// recomputes emission from the height — everything else is display face.
+    /// `signers` land as light Full entries (zero nonce/logits — only the
+    /// signer projection matters on the legacy duty face).
+    fn v03_row(h: u64, prev: Option<[u8; 32]>, signers: Option<Vec<[u8; 33]>>) -> Row {
+        Row {
+            ver: Ver::V03,
+            height: h,
+            ts: 1_794_000_000 + h * 60,
+            bits: 4,
+            miner: String::new(),
+            miner_addr: Some(fixed_addr(0x42)),
+            toks: vec![],
+            cb_m: 0,
+            cb_s: 0,
+            gpu_verified: false,
+            block_hash: String::new(),
+            anchor_ok: None,
+            vouched: None,
+            gov: None,
+            prev_hash: prev,
+            vouch_entries: signers.map(|ss| {
+                ss.into_iter()
+                    .map(|s| RowVouchEntry::Full {
+                        signer: s,
+                        anchor_hash: [0u8; 32],
+                        work_nonce: [0u8; 32],
+                        work_logits: [0u8; 32],
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// A full replay row at a batch-active height: the row's own hash feeds
+    /// the prev-link spine and the entries ride verbatim.
+    fn v03_row_entries(
+        h: u64,
+        prev: Option<[u8; 32]>,
+        own_hash: [u8; 32],
+        entries: Vec<RowVouchEntry>,
+    ) -> Row {
+        Row {
+            ver: Ver::V03,
+            height: h,
+            ts: 1_794_000_000 + h * 60,
+            bits: 4,
+            miner: String::new(),
+            miner_addr: Some(fixed_addr(0x42)),
+            toks: vec![],
+            cb_m: 0,
+            cb_s: 0,
+            gpu_verified: false,
+            block_hash: hex(&own_hash),
+            anchor_ok: None,
+            vouched: None,
+            gov: None,
+            prev_hash: prev,
+            vouch_entries: Some(entries),
+        }
+    }
+
+    /// A vouch with garbage signature bytes: scan verifies NO signatures —
+    /// the parse face only needs the signer to ride the row (the node
+    /// already refused invalid vouches before the block hit the ledger).
+    fn gated_vouch(signer: [u8; 33], target: [u8; 32]) -> tnet_core::v03::VouchV03 {
+        tnet_core::v03::VouchV03 {
+            signer,
+            block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
+            sig: vec![0u8; tnet_core::keys::SIG_LEN],
+        }
+    }
+
+    /// The stake-gate fix end to end: a full-body chain crossing the
+    /// activation height replays the duty-aware face (gated rows carry the
+    /// body's vouch entries, pre-gate rows keep the pre-gate face) and the
+    /// conservation identity closes WITH the gate's burns counted. Pre-fix
+    /// this died `held != emission` from the first gated block.
+    #[test]
+    fn gated_heights_replay_duty_aware_and_conserve_with_burns() {
+        let a = anchor();
+        let miner = fixed_addr(0x42);
+        let signer = fixed_addr(0x60);
+        let mut prev = a;
+        let mut rows = Vec::new();
+        for h in 1u64..=251 {
+            let mut b = mk_block(h, prev, 1_794_000_000 + h * 60, miner);
+            if v03::vouches_active_at(h) {
+                let v = gated_vouch(signer, prev);
+                let vid = v03::vouch_id_v03(&v).unwrap();
+                b.body.vouches.push(v03::VouchEntryV03::Full(v));
+                b.header.vouches_count = 1;
+                b.header.vouches_root = v03::merkle_root(&[vid]);
+            }
+            prev = v03::block_hash_v03(&b).unwrap();
+            match parse_line(&face_line(&b), h as usize, &a) {
+                Parsed::Row(r) => rows.push(r),
+                _ => panic!("gated chain row must parse"),
+            }
+        }
+        // the duty face rides the row: a gated world's rows carry the body's
+        // signers; the shipped pre-activation world (both gates None) carries
+        // none — a body is still present, so the set is SOME and EMPTY
+        let last = rows.last().unwrap();
+        assert_eq!(last.height, 251);
+        if v03::vouches_active_at(251) {
+            assert_eq!(entry_signers(last), Some(vec![signer]));
+        } else {
+            assert_eq!(entry_signers(last), Some(vec![]));
+        }
+        // pre-gate rows keep the pre-gate face (vouches inactive below 250):
+        // a body is present, so the set is SOME and EMPTY — not None
+        assert_eq!(entry_signers(&rows[0]), Some(vec![]));
+        // the identity closes with the gate burns in the held-side sum
+        v03_conservation(&rows).unwrap();
+    }
+
+    /// Body-less rows (flat export rows, head-only records) replay fine below
+    /// the gate and are REFUSED at/after it — fail-closed, with the error
+    /// naming the missing-body problem and the remedy.
+    #[test]
+    fn bodyless_rows_refuse_at_gated_heights() {
+        // below the gate: the duty branch is dead, no body needed
+        let below = vec![
+            v03_row(1, Some([9u8; 32]), None),
+            v03_row(249, Some([9u8; 32]), None),
+        ];
+        v03_conservation(&below).unwrap();
+        // at the gate: the flat export row has the parent hash but no body
+        let line = format!(
+            r#"{{"height":250,"prev":"{}","ts":1794000000,"bits":4,"unit":{{"toks":[1,2,3,4]}},"miner":"{}","coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"hash":"cc","gpu_verified":false,"vouches_count":0}}"#,
+            hex(&[11u8; 32]),
+            hex(&fixed_addr(0x42)),
+        );
+        let row250 = match parse_line(&line, 1, &anchor()) {
+            Parsed::Row(r) => r,
+            _ => panic!("flat export row must parse"),
+        };
+        assert!(
+            row250.prev_hash.is_some(),
+            "flat row carries the parent hash"
+        );
+        assert_eq!(row250.vouch_entries, None, "flat row has no body: no entries");
+        if v03::stake_gate_active_at(250) {
+            let err = v03_conservation(&[v03_row(249, Some([9u8; 32]), None), row250])
+                .unwrap_err();
+            assert!(err.contains("stake-gate"), "{err}");
+            assert!(err.contains("no block body"), "{err}");
+            assert!(err.contains("h=250"), "{err}");
+        } else {
+            // shipped pre-activation world: the duty branch is dead at every
+            // height, so the body-less flat row replays like any other row
+            v03_conservation(&[v03_row(249, Some([9u8; 32]), None), row250])
+                .expect("body-less rows replay while the gate ships None");
+        }
+    }
+
+    /// The None-vs-empty distinction at gated heights: a full-body row with
+    /// ZERO carried vouches legitimately carries an empty signer set and
+    /// replays fine — only a missing BODY (None) refuses.
+    #[test]
+    fn empty_body_signer_set_is_legitimate_at_gated_heights() {
+        let rows = vec![
+            v03_row(249, Some([9u8; 32]), None),
+            v03_row(250, Some([9u8; 32]), Some(vec![])),
+            v03_row(251, Some([9u8; 32]), Some(vec![fixed_addr(0x60)])),
+        ];
+        v03_conservation(&rows).unwrap();
+    }
+
+    // ---------------- window-batched duty face (claim-table replay) ----------------
+
+    /// Deterministic fake spine tall enough for the K=8 window (the core
+    /// `vouch_batch_tests` fixture shape): height h's hash is `bhash(h)`.
+    fn bhash(h: u64) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0] = 0xB5;
+        b[8..16].copy_from_slice(&h.to_le_bytes());
+        b
+    }
+
+    /// The light Full row entry a decoded body produces (zero nonce/logits
+    /// keep the digest deterministic for the ref-building tests).
+    fn light_full(signer: [u8; 33], anchor: [u8; 32]) -> RowVouchEntry {
+        RowVouchEntry::Full {
+            signer,
+            anchor_hash: anchor,
+            work_nonce: [1u8; 32],
+            work_logits: [2u8; 32],
+        }
+    }
+
+    fn light_ref(signer: [u8; 33], anchor: [u8; 32], digest: [u8; 32]) -> RowVouchEntry {
+        RowVouchEntry::Ref {
+            signer,
+            anchor_hash: anchor,
+            claim_digest: digest,
+        }
+    }
+
+    /// The digest of the light Full face — the same function the node's
+    /// claim table keys on (`claim_digest_v03`).
+    fn light_digest(e: &RowVouchEntry) -> [u8; 32] {
+        match e {
+            RowVouchEntry::Full {
+                signer,
+                anchor_hash,
+                work_nonce,
+                work_logits,
+            } => v03::claim_digest_v03(signer, anchor_hash, work_nonce, work_logits),
+            RowVouchEntry::Ref { claim_digest, .. } => *claim_digest,
+        }
+    }
+
+    /// CROSS-FACE PARITY at activation-fill size (the Phase 4 pin): ONE
+    /// body of MAX_VOUCHES (17) fresh first sightings — the guaranteed
+    /// >4-sighting case — must produce the IDENTICAL capped outcome on
+    /// every face: scan's signature-free resolver (pairs + deferred
+    /// digests) == tnet-core's batch checker (duty_pairs + deferred tail).
+    /// Both must forward exactly the FIRST 4 entries in body order and
+    /// defer the 13-entry tail (zero seeds, zero pairs, NOT installed into
+    /// either claim table). The same outcome shape the node live face, the
+    /// boot replay, the index and the verify auditor derive — every face
+    /// pins against this checker, so this test is the split's canonical
+    /// statement.
+    #[test]
+    fn activation_fill_body_capped_outcome_matches_the_core_checker() {
+        let mut entries_scan = Vec::new();
+        let mut entries_core = Vec::new();
+        let mut addrs = Vec::new();
+        for i in 0..v03::MAX_VOUCHES {
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x50u8 + i as u8; 32]);
+            let signer = v03::addr_bytes_of_pk(&pk);
+            addrs.push(signer);
+            entries_scan.push(light_full(signer, bhash(10)));
+            let mut vv = tnet_core::v03::VouchV03 {
+                signer,
+                block_hash: bhash(10),
+                work_nonce: [1u8; 32],
+                work_logits: [2u8; 32],
+                sig: vec![],
+            };
+            tnet_core::v03::sign_vouch(&sk, &pk, &mut vv).unwrap();
+            entries_core.push(v03::VouchEntryV03::Full(vv));
+        }
+        assert_eq!(entries_scan.len(), 17, "the activation-fill body size");
+        let pk_addrs = addrs.clone();
+        let pk_of = move |a: &[u8; 33]| -> Option<Vec<u8>> {
+            pk_addrs.iter().position(|x| x == a).map(|i| {
+                let (_, pk) =
+                    tnet_core::keys::keypair_from_seed(&[0x50u8 + i as u8; 32]);
+                pk
+            })
+        };
+        let mut hash_at = |hh: u64| -> Option<[u8; 32]> {
+            if hh == 0 || hh > 40 {
+                None
+            } else {
+                Some(bhash(hh))
+            }
+        };
+        // scan's face: signature-free, commit inside
+        let mut table_scan = VouchClaimTableV03::new();
+        let (pairs_scan, deferred_scan) =
+            resolve_batch_duty(12, &entries_scan, &mut table_scan, &mut hash_at, 8)
+                .unwrap_or_else(|e| panic!("scan resolver refused the fill body: {e}"));
+        // the checker's face (the commit is the caller's job — parity is
+        // about the OUTCOME; the caller installs first_sightings only)
+        let outcome = v03::check_vouch_entry_batch_gated(
+            12,
+            &entries_core,
+            pk_of,
+            hash_at,
+            &VouchClaimTableV03::new(),
+            8,
+            v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .expect("core checker accepts the fill body");
+        // duty pairs: exactly the forwarded prefix, body order
+        assert_eq!(pairs_scan, outcome.duty_pairs, "duty pairs identical");
+        assert_eq!(
+            outcome.duty_pairs.len(),
+            v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
+        assert_eq!(outcome.duty_pairs[0].0, addrs[0], "body order");
+        assert_eq!(
+            outcome.duty_pairs[3].0,
+            addrs[3],
+            "the fourth entry is the last forwarded one"
+        );
+        assert_eq!(outcome.duty_pairs.len(),
+            v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
+        assert_eq!(outcome.duty_pairs[0].0, addrs[0], "body order");
+        assert_eq!(
+            outcome.duty_pairs[3].0,
+            addrs[3],
+            "the fourth entry is the last forwarded one"
+        );
+        // deferred tails: identical digests, body order
+        let deferred_core: Vec<[u8; 32]> = outcome
+            .deferred
+            .iter()
+            .map(|f| f.claim_digest)
+            .collect();
+        assert_eq!(deferred_scan, deferred_core, "deferred tails identical");
+        assert_eq!(
+            deferred_scan.len(),
+            17 - v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
+        assert_eq!(
+            deferred_scan[0],
+            light_digest(&entries_scan[v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST]),
+            "the tail starts at the fifth body entry"
+        );
+        // and NEITHER table holds the deferred digests (the digest stays
+        // out of the table so later bodies re-present the claim)
+        for d in &deferred_scan {
+            assert!(!table_scan.contains(d), "scan must not table the tail");
+        }
+        assert_eq!(
+            table_scan.len(),
+            v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            "scan installed exactly the forwarded subset"
+        );
+    }
+
+    /// The replay rebuilds the identical claim table and duty pairs as the
+    /// node: the same mixed Full/Ref chain resolved block by block through
+    /// scan's signature-free resolver and through tnet-core's
+    /// `check_vouch_entry_batch_gated` (the acceptance authority, with the
+    /// same commit-point discipline) must produce equal pairs per block and
+    /// equal table records at the end. Includes the seam-#5 tolerance: the
+    /// duplicate full-form re-carry of the TABLED claim rides with zero new
+    /// sightings in both.
+    #[test]
+    fn batch_mixed_chain_pairs_and_table_match_the_core_checker() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xB1u8; 32]);
+        let signer = v03::addr_bytes_of_pk(&pk);
+        let pk_of = |a: &[u8; 33]| -> Option<Vec<u8>> {
+            if *a == signer {
+                Some(pk.clone())
+            } else {
+                None
+            }
+        };
+        let mut hash_at = |hh: u64| -> Option<[u8; 32]> {
+            if hh == 0 || hh > 40 {
+                None
+            } else {
+                Some(bhash(hh))
+            }
+        };
+        // the claim: anchored at h=10, first-sighted at h=11, refs carry it
+        // through d=2..=7, and h=18 re-carries it in FULL form (d=8, the
+        // last window block — tolerated duplicate sighting)
+        let mut v = tnet_core::v03::VouchV03 {
+            signer,
+            block_hash: bhash(10),
+            work_nonce: [1u8; 32],
+            work_logits: [2u8; 32],
+            sig: vec![],
+        };
+        v03::sign_vouch(&sk, &pk, &mut v).unwrap();
+        let digest = v03::claim_digest_of_full(&v);
+        let full_light = RowVouchEntry::Full {
+            signer,
+            anchor_hash: bhash(10),
+            work_nonce: [1u8; 32],
+            work_logits: [2u8; 32],
+        };
+        let ref_light = light_ref(signer, bhash(10), digest);
+        let plan: Vec<(u64, RowVouchEntry)> = (11..=17)
+            .map(|h| {
+                (
+                    h,
+                    if h == 11 {
+                        full_light.clone()
+                    } else {
+                        ref_light.clone()
+                    },
+                )
+            })
+            .chain(std::iter::once((18u64, full_light.clone())))
+            .collect();
+
+        let mut table_scan = VouchClaimTableV03::new();
+        let mut table_core = VouchClaimTableV03::new();
+        for (h, e) in &plan {
+            // scan's resolver (signature-free, commit inside)
+            let (pairs_scan, deferred_scan) = resolve_batch_duty(
+                *h,
+                std::slice::from_ref(e),
+                &mut table_scan,
+                &mut hash_at,
+                8,
+            )
+            .unwrap_or_else(|e| panic!("h={h}: scan resolver refused an honest body: {e}"));
+            // the node's acceptance checker (signature-verifying, commit
+            // separated — the caller commits after the block resolves)
+            let entries_core = vec![match e {
+                RowVouchEntry::Full {
+                    signer,
+                    anchor_hash,
+                    work_nonce,
+                    work_logits,
+                } => {
+                    let mut vv = tnet_core::v03::VouchV03 {
+                        signer: *signer,
+                        block_hash: *anchor_hash,
+                        work_nonce: *work_nonce,
+                        work_logits: *work_logits,
+                        sig: vec![],
+                    };
+                    v03::sign_vouch(&sk, &pk, &mut vv).unwrap();
+                    v03::VouchEntryV03::Full(vv)
+                }
+                RowVouchEntry::Ref {
+                    signer,
+                    anchor_hash,
+                    claim_digest,
+                } => v03::VouchEntryV03::Ref(tnet_core::v03::VouchRefV03 {
+                    signer: *signer,
+                    anchor_hash: *anchor_hash,
+                    claim_digest: *claim_digest,
+                }),
+            }];
+            let outcome = v03::check_vouch_entry_batch_gated(
+                *h,
+                &entries_core,
+                pk_of,
+                hash_at,
+                &table_core,
+                8,
+                v03::VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("h={h}: core checker refused the same body: {e}"));
+            assert_eq!(
+                pairs_scan, outcome.duty_pairs,
+                "h={h}: duty pairs must match the node's checker"
+            );
+            // the deferred tails must match too (empty on this single-entry
+            // plan — the >4-sighting parity pin below exercises the tail)
+            assert!(
+                deferred_scan
+                    == outcome
+                        .deferred
+                        .iter()
+                        .map(|f| f.claim_digest)
+                        .collect::<Vec<_>>(),
+                "h={h}: deferred tails must match the node's checker"
+            );
+            for fs in &outcome.first_sightings {
+                table_core.insert(
+                    fs.claim_digest,
+                    VouchClaimRecordV03 {
+                        signer: fs.signer,
+                        anchor_hash: fs.anchor_hash,
+                        anchor_height: fs.anchor_height,
+                        first_seen_height: *h,
+                    },
+                );
+            }
+            table_core.retain_in_window(*h);
+            // exactly one first sighting (h=11); the duplicate-Full at h=18
+            // adds none. The record retires after the h=18 COMMIT: tip =
+            // anchor + K means no future block can still carry it (the
+            // tolerated re-carry resolved against the pre-commit table)
+            let want = if *h < 18 { 1 } else { 0 };
+            assert_eq!(table_scan.len(), want, "h={h}: scan table size");
+            assert_eq!(table_core.len(), want, "h={h}: core table size");
+            if *h == 17 {
+                // both tables hold the SAME record for the SAME digest —
+                // compared at the last in-window tip (h=18's commit retires
+                // the record from both, the trim stays symmetric)
+                let rec_scan = table_scan.get(&digest).unwrap();
+                let rec_core = table_core.get(&digest).unwrap();
+                assert_eq!(rec_scan, rec_core);
+                assert_eq!(rec_scan.anchor_height, 10);
+                assert_eq!(rec_scan.first_seen_height, 11);
+            }
+        }
+    }
+
+    /// Unresolved and expired references refuse fail-closed, naming the
+    /// height and the reason (S4 §1.2: the A1 bodyless-refuse channel).
+    #[test]
+    fn unresolved_and_expired_refs_refuse_fail_closed() {
+        let signer = fixed_addr(0x60);
+        let mut hash_at = |hh: u64| -> Option<[u8; 32]> {
+            if hh == 0 || hh > 40 {
+                None
+            } else {
+                Some(bhash(hh))
+            }
+        };
+        let mut table = VouchClaimTableV03::new();
+        // an anchor at h=10 resolves (d=2 from h=12), but the digest was
+        // never first-sighted: "claim reference unknown"
+        let ghost = light_ref(signer, bhash(10), [0xEE; 32]);
+        let err = resolve_batch_duty(12, &[ghost], &mut table, &mut hash_at, 8).unwrap_err();
+        assert!(err.contains("h=12"), "{err}");
+        assert!(err.contains("claim reference unknown"), "{err}");
+        // expired: the claim's window closed at h=18; a ref at h=19 walks
+        // d=9 > K=8 and dies at the WINDOW walk — before any table access
+        let claimed_anchor = bhash(10);
+        let digest = light_digest(&light_full(signer, claimed_anchor));
+        let mut table2 = VouchClaimTableV03::new();
+        table2.insert(
+            digest,
+            VouchClaimRecordV03 {
+                signer,
+                anchor_hash: claimed_anchor,
+                anchor_height: 10,
+                first_seen_height: 11,
+            },
+        );
+        let late = light_ref(signer, claimed_anchor, digest);
+        let err = resolve_batch_duty(19, &[late], &mut table2, &mut hash_at, 8).unwrap_err();
+        assert!(err.contains("h=19"), "{err}");
+        assert!(err.contains("claim anchor not within the K window"), "{err}");
+    }
+
+    /// End to end through the conservation replay at an INJECTED batch
+    /// activation (the `*_from` two-branch convention — the shipped constant
+    /// is never touched): a spine + full-first-sighting + refs + a duplicate
+    /// full-form re-carry conserves; the same rows through the SHIPPED
+    /// wrapper replay the legacy face — and a row naming a REF entry at a
+    /// shipped-gate height is refused fail-closed (defensive: decode never
+    /// admits one there).
+    #[test]
+    fn batch_active_chain_conserves_through_the_claim_table() {
+        let signer = fixed_addr(0x60);
+        // rows h=1..=10 lay the spine; h=11 first sighting (anchor h=10);
+        // h=12 ref; h=13 duplicate full re-carry (d=3, tolerated)
+        let mut rows: Vec<Row> = (1..=10u64)
+            .map(|h| {
+                v03_row_entries(h, Some(bhash(h - 1)), bhash(h), vec![])
+            })
+            .collect();
+        let full = light_full(signer, bhash(10));
+        let digest = light_digest(&full);
+        rows.push(v03_row_entries(11, Some(bhash(10)), bhash(11), vec![full.clone()]));
+        rows.push(v03_row_entries(
+            12,
+            Some(bhash(11)),
+            bhash(12),
+            vec![light_ref(signer, bhash(10), digest)],
+        ));
+        rows.push(v03_row_entries(
+            13,
+            Some(bhash(12)),
+            bhash(13),
+            vec![full.clone()],
+        ));
+        // injected activation: the batch branch resolves the window face
+        v03_conservation_gated(&rows, Some(11)).unwrap();
+        // shipped wrapper (None): every height takes the LEGACY face — the
+        // carried signers ride as-is, the claim table never activates; the
+        // same rows conserve byte-identically to the pre-batch replay
+        // (the h=12 REF row is impossible through decode at a shipped-gate
+        // height, so the legacy face here sees Full entries only)
+        let mut shipped_rows = rows.clone();
+        shipped_rows[11].vouch_entries = Some(vec![full.clone()]);
+        v03_conservation(&shipped_rows).unwrap();
+        // the defensive legacy refusal: a hand-built row naming a REF entry
+        // at a shipped-gate height dies loudly, naming the height
+        let err = v03_conservation(&rows).unwrap_err();
+        assert!(err.contains("h=12"), "{err}");
+        assert!(err.contains("fail-closed before the batch activation height"), "{err}");
+    }
+
+    /// Shipped-constant pin: the batch gate fired at 300, so heights below
+    /// it stay dormant (legacy face, legacy window) and heights at/above it
+    /// go batch-active with the K window (the wrapper passes the shipped
+    /// constant through unchanged).
+    #[test]
+    fn batch_gate_fired_splits_dormant_and_active() {
+        assert_eq!(v03::VOUCH_BATCH_ACTIVATION_HEIGHT, Some(300));
+        for h in [0u64, 1, 299] {
+            assert!(!v03::vouch_batch_active_at(h), "below-gate at h={h}");
+            assert_eq!(v03::vouch_window_at(h), v03::VOUCH_WINDOW);
+        }
+        for h in [300u64, 2500, u64::MAX] {
+            assert!(v03::vouch_batch_active_at(h), "fired gate at h={h}");
+            assert_eq!(v03::vouch_window_at(h), v03::VOUCH_BATCH_K);
+        }
+        // at sub-gate heights the shipped wrapper and an explicit None
+        // injection are the same face: a legacy vouch-carrying chain
+        // conserves through both
+        let rows = vec![
+            v03_row(1, Some(anchor()), Some(vec![fixed_addr(0x60)])),
+            v03_row(2, Some([9u8; 32]), Some(vec![])),
+        ];
+        v03_conservation(&rows).unwrap();
+        v03_conservation_gated(&rows, None).unwrap();
+    }
+
     #[test]
     fn v03_gap_and_duplicate_heights_counted() {
         let miner = fixed_addr(0x42);
@@ -2519,10 +3513,12 @@ mod tests {
         let v = tnet_core::v03::VouchV03 {
             signer,
             block_hash: v03::block_hash_v03(&blocks[0]).unwrap(),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![0u8; tnet_core::keys::SIG_LEN],
         };
         let vid = v03::vouch_id_v03(&v).unwrap();
-        b.body.vouches.push(v);
+        b.body.vouches.push(v03::VouchEntryV03::Full(v));
         b.header.vouches_count = 1;
         b.header.vouches_root = v03::merkle_root(&[vid]);
         let line = face_line(&b);

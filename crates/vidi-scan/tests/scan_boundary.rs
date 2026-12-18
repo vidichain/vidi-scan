@@ -125,11 +125,11 @@ fn run_raw(args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// Red line 4, process level: `--langs-out` / `--blocks-langs-out` write the
-/// twenty-one faces (root = en, one dir per other language) from one parse —
-/// the exact call shape the strip cycle makes.
+/// The English-only faces, process level: `--langs-out` / `--blocks-langs-out`
+/// write the single root face from one parse — the exact call shape the strip
+/// cycle makes — and no per-language subtree is ever created.
 #[test]
-fn langs_out_writes_all_twenty_one_faces() {
+fn langs_out_writes_the_english_face_only() {
     let a = v03::genesis_anchor().unwrap();
     let d = tempdir("langs");
     let ledger = d.join("blocks.jsonl");
@@ -142,37 +142,34 @@ fn langs_out_writes_all_twenty_one_faces() {
         "--langs-out",
         idx.to_str().unwrap(),
     ]);
-    assert_eq!(code, 0, "index faces failed: {err}");
-    for lang in [
-        "", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
-        "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
-    ] {
-        let p = if lang.is_empty() {
-            idx.join("index.html")
-        } else {
-            idx.join(lang).join("index.html")
-        };
-        let html = fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
-        assert!(html.contains("<html lang="), "{p:?} carries its lang attribute");
-    }
+    assert_eq!(code, 0, "index face failed: {err}");
+    let html = fs::read_to_string(idx.join("index.html")).unwrap();
+    assert!(
+        html.contains("<html lang=\"en\">"),
+        "the en face carries its lang attribute"
+    );
 
     let (code, _out, err) = run_raw(&[
         ledger.to_str().unwrap(),
         "--blocks-langs-out",
         idx.to_str().unwrap(),
     ]);
-    assert_eq!(code, 0, "blocks faces failed: {err}");
-    for lang in [
-        "", "ar", "id", "es", "zh", "hr", "de", "el", "he", "fr", "it", "ja",
-        "nl", "ko", "pl", "pt", "ru", "ro", "tr", "sk", "sv",
-    ] {
-        let p = if lang.is_empty() {
-            idx.join("blocks.html")
-        } else {
-            idx.join(lang).join("blocks.html")
-        };
-        let html = fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
-        assert!(html.contains("<html lang="), "{p:?} carries its lang attribute");
+    assert_eq!(code, 0, "blocks face failed: {err}");
+    let bhtml = fs::read_to_string(idx.join("blocks.html")).unwrap();
+    assert!(
+        bhtml.contains("<html lang=\"en\">"),
+        "the en blocks face carries its lang attribute"
+    );
+
+    // No per-language subtree may exist: the language tree is retired, and a
+    // directory under the faces root means a language face came back.
+    for entry in fs::read_dir(&idx).unwrap() {
+        let entry = entry.unwrap();
+        assert!(
+            !entry.file_type().unwrap().is_dir(),
+            "{:?}: no directory under the faces root",
+            entry.path()
+        );
     }
 }
 
