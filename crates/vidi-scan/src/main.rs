@@ -1489,7 +1489,7 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
     let h1 = pts.last().map(|p| p.0).unwrap_or(0);
     let hr_min = hr.iter().cloned().fold(f64::INFINITY, f64::min);
     let mut svg = format!(
-        "<svg viewBox=\"0 0 {w} {hgt}\" width=\"100%\" role=\"img\" aria-label=\"Network curve: relative effective hashrate and difficulty over the last {n} blocks\">{g}"
+        "<svg viewBox=\"0 0 {w} {hgt}\" width=\"100%\" role=\"img\" aria-label=\"Network pace: block interval and difficulty over the last {n} blocks\">{g}"
     );
     svg.push_str(&format!(
         "<text x=\"{pl}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--accent-ink)\">{:.0} a.u.</text>",
