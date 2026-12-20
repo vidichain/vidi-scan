@@ -2,12 +2,15 @@
 //!
 //!   vidi-scan <ledger> [--out <index.html>] [--blocks-out <blocks.html>]
 //!                     [--pool-stats <stats.json>]
+//!   vidi-scan <ledger> --langs-out <dir>          # index face (English)
+//!   vidi-scan <rows>   --blocks-langs-out <dir>   # blocks face (English)
 //!
-//! The site is English-only: `--out` writes the single index face and
-//! `--blocks-out` the single blocks face — no per-language subtrees, no
-//! language bar, no second language anywhere in the tool. Every visible
-//! string comes from the baked-in English table (`src/en.rs`); a missing
-//! key aborts the render.
+//! The site is English-only: `--langs-out` writes the single
+//! `<dir>/index.html` face and `--blocks-langs-out` writes the single
+//! `<dir>/blocks.html` face — no per-language subtrees, no language bar.
+//! The flag names stay because the deployment's strip cycle calls them.
+//! English is canonical (`src/i18n.json`); the dictionary is validated at
+//! startup — a missing key aborts the render.
 //!
 //! Reads a chain ledger export (one JSON row per line) and renders a
 //! self-contained HTML page — no JavaScript, no external assets:
@@ -54,7 +57,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-mod en;
+mod i18n;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -77,6 +80,11 @@ fn main() {
     let mut out: Option<String> = None;
     let mut pool_stats_path: Option<String> = None;
     let mut blocks_out: Option<String> = None;
+    // English-only faces: one directory carrying index.html and blocks.html
+    // at the root, both rendered from one ledger parse. The flag names keep
+    // the deployment's calling contract; the per-language subtrees are gone.
+    let mut langs_out: Option<String> = None;
+    let mut blocks_langs_out: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -85,6 +93,20 @@ fn main() {
                     it.next()
                         .cloned()
                         .unwrap_or_else(|| die("missing value for --out")),
+                )
+            }
+            "--langs-out" => {
+                langs_out = Some(
+                    it.next()
+                        .cloned()
+                        .unwrap_or_else(|| die("missing value for --langs-out")),
+                )
+            }
+            "--blocks-langs-out" => {
+                blocks_langs_out = Some(
+                    it.next()
+                        .cloned()
+                        .unwrap_or_else(|| die("missing value for --blocks-langs-out")),
                 )
             }
             "--pool-stats" => {
@@ -114,7 +136,7 @@ fn main() {
         }
     }
     let ledger_path = ledger_path.unwrap_or_else(|| {
-        die("usage: vidi-scan <ledger.vldg|ledger.jsonl> [--out index.html] [--blocks-out blocks.html] [--pool-stats pool-stats.json]")
+        die("usage: vidi-scan <ledger.vldg|ledger.jsonl> [--out index.html] [--blocks-out blocks.html] [--langs-out dir] [--blocks-langs-out dir] [--pool-stats pool-stats.json]")
     });
 
     let anchor = v03::genesis_anchor().unwrap_or_else(|e| die(&format!("genesis anchor: {e}")));
@@ -145,7 +167,7 @@ fn main() {
         // scan Row model does not carry. A megabyte-scale clone of a
         // one-shot tool's input is the honest price of not entangling the
         // two parsers.
-        if blocks_out.is_some() {
+        if blocks_out.is_some() || blocks_langs_out.is_some() {
             export_text = Some(text.clone());
         }
         for (i, line) in text.lines().enumerate() {
@@ -175,12 +197,15 @@ fn main() {
     let mut stats = aggregate(&rows);
     stats.container = container;
     let pool = load_pool_stats(pool_stats_path.as_deref());
-    let html = render(&stats, &rows, &unver, &anchor, pool.as_ref());
+    for lang in i18n::LANGS {
+        i18n::validate(lang).unwrap_or_else(|e| die(&e));
+    }
+    let html = render(&stats, &rows, &unver, &anchor, pool.as_ref(), "en");
     // Small fix: write the index face when explicitly requested, or
     // when no face flag was given (legacy default). With only --blocks-out,
     // the caller asked for the blocks face alone — no cwd side-write.
     let out_path = out.clone().or_else(|| {
-        if blocks_out.is_none() {
+        if blocks_out.is_none() && langs_out.is_none() && blocks_langs_out.is_none() {
             Some("index.html".to_string())
         } else {
             None
@@ -199,18 +224,45 @@ fn main() {
             stats.container_label(),
         );
     }
+    // The English-only index face: one file at the directory root — no
+    // per-language subtree is ever created.
+    if let Some(dir) = &langs_out {
+        fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
+        let dst = format!("{dir}/index.html");
+        let page = render(&stats, &rows, &unver, &anchor, pool.as_ref(), "en");
+        fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
+        println!(
+            "langs index written: dir={} langs={} height={}",
+            dir,
+            i18n::LANGS.len(),
+            stats.height_max,
+        );
+    }
     // The block-explorer face — latest 64 blocks with full
     // header fields, one zero-JS <details> disclosure per block.
-    if blocks_out.is_some() {
+    if blocks_out.is_some() || blocks_langs_out.is_some() {
         let text = export_text.clone().unwrap_or_else(|| {
             die("the --blocks-out face needs the export-row jsonl (vidi-index export-vldg output), not the raw VLDG ledger — the explorer fields (prev / seals / tx counts) ride the export rows")
         });
         if let Some(bp) = &blocks_out {
-            let html = render_blocks(&text, &stats);
+            let html = render_blocks(&text, &stats, "en");
             fs::write(bp, html).unwrap_or_else(|e| die(&format!("write {}: {e}", bp)));
             println!(
                 "{} written: tip={} blocks_shown=64 face=zero-js",
                 bp, stats.height_max,
+            );
+        }
+        // The English-only blocks face: one file at the directory root.
+        if let Some(dir) = &blocks_langs_out {
+            fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("mkdir {dir}: {e}")));
+            let dst = format!("{dir}/blocks.html");
+            let page = render_blocks(&text, &stats, "en");
+            fs::write(&dst, page).unwrap_or_else(|e| die(&format!("write {dst}: {e}")));
+            println!(
+                "langs blocks written: dir={} langs={} tip={}",
+                dir,
+                i18n::LANGS.len(),
+                stats.height_max,
             );
         }
     }
@@ -279,6 +331,12 @@ struct Row {
     /// 4.6KB ML-DSA signature never rides a row — the fields below are the
     /// claim-table and duty-resolver inputs).
     vouch_entries: Option<Vec<RowVouchEntry>>,
+    /// v0.3 seal face: the block body's carried sealing verdicts, verbatim
+    /// as the node accepted them (scan verifies no signatures itself — the
+    /// replay validator re-checks the distinct-key quorum at/after the
+    /// verify pin and replays the h+1 verifier-pay settlement from them).
+    /// None = the row carries no body, same convention as `vouch_entries`.
+    seal_votes: Option<Vec<v03::SealVoteV03>>,
 }
 
 /// One vouch entry as the scan replay sees it — the dual-form face of the
@@ -562,6 +620,11 @@ fn v03_row_checks(
                 })
                 .collect(),
         ),
+        // the body's carried seal verdicts verbatim — the replay validator
+        // re-checks the distinct-key quorum at/after the verify pin and
+        // replays the h+1 verifier-pay settlement from them (scan itself
+        // verifies no signatures; the node accepted this face)
+        seal_votes: Some(b.body.seal_votes.clone()),
     })
 }
 
@@ -642,6 +705,8 @@ fn parse_v03_flat_row(v: &Value, line_no: usize, anchor: &[u8; 32]) -> Parsed {
         gov: None,
         prev_hash,
         vouch_entries: None,
+        // legacy JSONL face carries no bodies
+        seal_votes: None,
     })
 }
 
@@ -700,6 +765,7 @@ fn parse_v02_row(v: &Value, line_no: usize) -> Parsed {
         gov: None,
         prev_hash: None,
         vouch_entries: None,
+        seal_votes: None, // v0.2 legacy face carries no bodies
     })
 }
 
@@ -848,6 +914,7 @@ fn head_row_checks(
         gov: None, // honestly absent: a head-only record carries no txs
         prev_hash: Some(h.prev),
         vouch_entries: None, // honestly absent: a head-only record carries no body
+        seal_votes: None,    // honestly absent: a head-only record carries no body
     })
 }
 
@@ -937,9 +1004,16 @@ fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result
         // one channel for both gates — the stake gate and the window batch.
         let gated = v03::stake_gate_active_at(r.height) || batch_active(r.height);
         let entries: &[RowVouchEntry] = r.vouch_entries.as_deref().unwrap_or(&[]);
-        if gated && (r.vouch_entries.is_none() || r.prev_hash.is_none()) {
+        // The verify pin's seal face rides the same channel: at/after the
+        // pin the replay validator checks the distinct-key quorum and the
+        // h+1 settlement replays from the body's carried votes, so a
+        // body-less row has nothing lawful to settle from.
+        let pinned = v03::verify_committee_active_at(r.height);
+        if (gated && (r.vouch_entries.is_none() || r.prev_hash.is_none()))
+            || (pinned && r.seal_votes.is_none())
+        {
             return Err(format!(
-                "h={}: stake-gate active but this row carries no block body (flat export row or head-only record) — the gated duty replay needs the parent hash and the body's vouch entries; feed a full-body ledger (VLDG records or face rows)",
+                "h={}: stake-gate/verify-pin active but this row carries no block body (flat export row or head-only record) — the gated duty replay needs the parent hash and the body's vouch entries, and the pinned replay needs the body's seal votes; feed a full-body ledger (VLDG records or face rows)",
                 r.height
             ));
         }
@@ -986,6 +1060,12 @@ fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result
             &BlockDuty {
                 prev_hash: r.prev_hash.unwrap_or([0u8; 32]),
                 vouches: &duty_pairs,
+                served: &[],
+                // the body's carried seal verdicts verbatim (None on
+                // body-less rows is refused above at/after the pin; below
+                // the pin the core leaves them unused and replay stays
+                // byte-identical)
+                seal_votes: r.seal_votes.as_deref().unwrap_or(&[]),
             },
         )?;
     }
@@ -1415,10 +1495,18 @@ fn short(s: &str) -> String {
 /// scan Row model does not carry (prev hash, seal/tx/vouch counts, the
 /// three body roots, fee burn). Latest 64 blocks, one zero-JS <details>
 /// disclosure per block, rendered into blocks-page.html.
-/// Network curve — per-block intervals give a RELATIVE effective hashrate
-/// (work per second of the difficulty target; no absolute hash-count
-/// calibration is claimed), with the difficulty step for context. Pure
-/// static SVG, zero JS; palette rides CSS vars.
+/// Network curve — per-block intervals and the difficulty step. Pure static
+/// SVG, zero JS; palette rides CSS vars.
+///
+/// Honesty note: an "effective hashrate" figure (work / interval) is only
+/// meaningful while the target is above the v1 floor. The v1 target is a
+/// hex-prefix check (prims::check_target: the first bits/4 hex digits must
+/// be zero), so at bits < 4 every candidate forward passes and the block
+/// interval measures the fastest miner's single-unit latency plus assembly
+/// overhead — NOT total network effort. The chain has sat on that floor
+/// (bits=1) since h=91; bit-granularity retargeting (check_target_v2,
+/// 30-block epochs, clamp low 1) takes over at RETARGET2_HEIGHT=1000.
+/// Until then this face plots the interval itself, labeled as such.
 fn net_curve_svg(rows: &[Row]) -> (String, usize) {
     let mut pts: Vec<(u64, u64, u32)> =
         rows.iter().map(|r| (r.height, r.ts, r.bits)).collect();
@@ -1439,18 +1527,17 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
     let pr = 64.0f64;
     let pt = 16.0f64;
     let pb = 42.0f64;
-    let mut hr: Vec<f64> = Vec::with_capacity(n);
+    let mut ivs: Vec<f64> = Vec::with_capacity(n);
     for i in 1..n {
         let dt = (pv[i].1.saturating_sub(pv[i - 1].1)) as f64;
-        let dt = dt.max(60.0);
-        hr.push((2u64.pow(pv[i].2) as f64) / dt);
+        ivs.push(dt.max(60.0));
     }
-    let hr_max = hr.iter().cloned().fold(0.0f64, f64::max).max(f64::MIN_POSITIVE);
+    let iv_max = ivs.iter().cloned().fold(0.0f64, f64::max).max(f64::MIN_POSITIVE);
     let bmin = pv[1..].iter().map(|p| p.2).min().unwrap_or(0);
     let bmax = pv[1..].iter().map(|p| p.2).max().unwrap_or(1);
     let brange = (bmax - bmin).max(1) as f64;
     let x = |i: usize| pl + (i as f64) * ((w - pl - pr) / ((n - 1) as f64));
-    let yh = |v: f64| pt + (1.0 - v / hr_max) * (hgt - pt - pb);
+    let yh = |v: f64| pt + (1.0 - v / iv_max) * (hgt - pt - pb);
     let yb = |b: u32| pt + (1.0 - (b as f64 - bmin as f64) / brange) * (hgt - pt - pb);
     let mut g = String::new();
     for k in 1..4 {
@@ -1460,7 +1547,7 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
             w - pr
         ));
     }
-    let hp: Vec<String> = hr
+    let hp: Vec<String> = ivs
         .iter()
         .enumerate()
         .map(|(i, v)| format!("{:.1},{:.1}", x(i + 1), yh(*v)))
@@ -1476,9 +1563,9 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
         "<polyline points=\"{}\" fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"1.4\" stroke-dasharray=\"3 4\"/>",
         bp.join(" ")
     ));
-    for (i, v) in hr.iter().enumerate() {
+    for (i, v) in ivs.iter().enumerate() {
         g.push_str(&format!(
-            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"2.6\" fill=\"var(--accent)\"><title>h={} · {:.0} a.u.</title></circle>",
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"2.6\" fill=\"var(--accent)\"><title>h={} · {:.0} s</title></circle>",
             x(i + 1),
             yh(*v),
             pv[i + 1].0,
@@ -1487,18 +1574,25 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
     }
     let h0 = pts.first().map(|p| p.0).unwrap_or(0);
     let h1 = pts.last().map(|p| p.0).unwrap_or(0);
-    let hr_min = hr.iter().cloned().fold(f64::INFINITY, f64::min);
+    let iv_min = ivs.iter().cloned().fold(f64::INFINITY, f64::min);
+    let iv_mean = ivs.iter().sum::<f64>() / (ivs.len().max(1) as f64);
     let mut svg = format!(
         "<svg viewBox=\"0 0 {w} {hgt}\" width=\"100%\" role=\"img\" aria-label=\"Network pace: block interval and difficulty over the last {n} blocks\">{g}"
     );
     svg.push_str(&format!(
-        "<text x=\"{pl}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--accent-ink)\">{:.0} a.u.</text>",
+        "<text x=\"{pl}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--accent-ink)\">{:.0} s</text>",
         pt + 10.0,
-        hr_max
+        iv_max
     ));
     svg.push_str(&format!(
-        "<text x=\"{pl}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--muted)\">{:.0} a.u.</text>",
-        hgt - pb - 4.0, hr_min
+        "<text x=\"{pl}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--muted)\">{:.0} s</text>",
+        hgt - pb - 4.0, iv_min
+    ));
+    svg.push_str(&format!(
+        "<text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--accent-ink)\" text-anchor=\"end\">mean {:.0} s</text>",
+        w - pr,
+        pt + 10.0,
+        iv_mean
     ));
     svg.push_str(&format!(
         "<text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" fill=\"var(--muted)\" text-anchor=\"end\">{} bits</text>",
@@ -1527,7 +1621,7 @@ fn net_curve_svg(rows: &[Row]) -> (String, usize) {
 
 const BLOCKS_PAGE: &str = include_str!("blocks-page.html");
 
-fn render_blocks(text: &str, stats: &Stats) -> String {
+fn render_blocks(text: &str, stats: &Stats, lang: &str) -> String {
     let mut blocks: Vec<(u64, Value)> = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -1550,17 +1644,17 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
         let (ts, bits) = (n("ts"), n("bits"));
         let unit = v.get("unit");
         let seal_word = if n("seals_count") == 1 {
-            en::s("b_seal_one")
+            i18n::s(lang, "b_seal_one")
         } else {
-            en::s("b_seal_many")
+            i18n::s(lang, "b_seal_many")
         };
         let gpu_cell = if gpu {
-            format!("<span class=\"ok\">{}</span>", en::s("b_gpu_ok"))
+            format!("<span class=\"ok\">{}</span>", i18n::s(lang, "b_gpu_ok"))
         } else {
             "—".to_string()
         };
-        let summary = en::fill(
-            &en::s("b_summary_fmt"),
+        let summary = i18n::fill(
+            &i18n::s(lang, "b_summary_fmt"),
             &[
                 ("h", &format!("<b>{h}</b>")),
                 ("hash", &format!("<code>{}</code>", html_esc(hash))),
@@ -1577,22 +1671,22 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
         let row = |k: &str, val: String| {
             format!("<tr><th>{k}</th><td>{val}</td></tr>\n")
         };
-        rows_html.push_str(&row(&en::s("b_d_height"), h.to_string()));
+        rows_html.push_str(&row(&i18n::s(lang, "b_d_height"), h.to_string()));
         rows_html.push_str(&row(
-            &en::s("b_d_parent"),
+            &i18n::s(lang, "b_d_parent"),
             format!("<code>{}</code>", html_esc(&short(prev))),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_diff"),
+            &i18n::s(lang, "b_d_diff"),
             format!("bits={bits} · work={}", html_esc(&work_of(bits as u32))),
         ));
-        rows_html.push_str(&row(&en::s("b_d_time"), utc(ts)));
+        rows_html.push_str(&row(&i18n::s(lang, "b_d_time"), utc(ts)));
         rows_html.push_str(&row(
-            &en::s("b_d_miner"),
+            &i18n::s(lang, "b_d_miner"),
             format!("<code>{}</code>", html_esc(miner)),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_cb"),
+            &i18n::s(lang, "b_d_cb"),
             format!(
                 "{} / {} VIDI",
                 format_atoms(n("coinbase_miner") as u128),
@@ -1600,11 +1694,11 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_fee"),
+            &i18n::s(lang, "b_d_fee"),
             format!("{} VIDI", format_atoms(n("fee_burned") as u128)),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_body"),
+            &i18n::s(lang, "b_d_body"),
             format!(
                 "txs={} · seals={} · vouches={}",
                 n("tx_count"),
@@ -1613,7 +1707,7 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_roots"),
+            &i18n::s(lang, "b_d_roots"),
             format!(
                 "<code>{}</code> · <code>{}</code> · <code>{}</code>",
                 html_esc(&short(s("tx_root"))),
@@ -1634,7 +1728,7 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             .and_then(Value::as_str)
             .unwrap_or("-");
         rows_html.push_str(&row(
-            &en::s("b_d_unit"),
+            &i18n::s(lang, "b_d_unit"),
             format!(
                 "seed=<code>{}</code> · nonce={nonce} · pow=<code>{}</code>",
                 html_esc(&short(seed)),
@@ -1642,11 +1736,11 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             ),
         ));
         rows_html.push_str(&row(
-            &en::s("b_d_gpu"),
+            &i18n::s(lang, "b_d_gpu"),
             if gpu {
-                en::s("b_d_gpu_yes")
+                i18n::s(lang, "b_d_gpu_yes")
             } else {
-                en::s("b_d_gpu_no")
+                i18n::s(lang, "b_d_gpu_no")
             },
         ));
         rows_html.push_str("</table>\n</details>\n");
@@ -1656,14 +1750,14 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
     // cards below carry the full per-block detail) — zero JS, plain table.
     let mut btable = format!(
         "<table class=\"bk\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>\n<tbody>\n",
-        en::s("b_d_height"),
-        en::s("b_th_hash"),
-        en::s("i_th_time"),
-        en::s("i_th_miner"),
-        en::s("b_th_coinbase_ms"),
-        en::s("b_th_tx"),
-        en::s("b_th_seals"),
-        en::s("b_th_gpu"),
+        i18n::s(lang, "b_d_height"),
+        i18n::s(lang, "b_th_hash"),
+        i18n::s(lang, "i_th_time"),
+        i18n::s(lang, "i_th_miner"),
+        i18n::s(lang, "b_th_coinbase_ms"),
+        i18n::s(lang, "b_th_tx"),
+        i18n::s(lang, "b_th_seals"),
+        i18n::s(lang, "b_th_gpu"),
     );
     for (h, v) in &blocks {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("-");
@@ -1672,7 +1766,7 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
         let (hash, miner) = (s("hash"), s("miner"));
         let ts = n("ts");
         let gpu_cell = if gpu {
-            en::s("b_yes")
+            i18n::s(lang, "b_yes")
         } else {
             "—".to_string()
         };
@@ -1691,7 +1785,8 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
     btable.push_str("</tbody>\n</table>\n");
 
     let rendered_at = utc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    let sub = en::tf(
+    let sub = i18n::tf(
+        lang,
         "b_sub",
         &[
             ("shown", &blocks.len().to_string()),
@@ -1699,16 +1794,16 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             ("at", &rendered_at),
         ],
     );
-    en::fill(
+    i18n::fill(
         BLOCKS_PAGE,
         &[
-            ("html_lang", en::html_lang()),
-            ("dir_attr", en::dir_attr()),
-            ("b_title", &en::s("b_title")),
-            ("b_h1", &en::s("b_h1")),
-            ("b_strap2", &en::s("b_strap2")),
-            ("b_summary", &en::s("b_summary")),
-            ("b_mainnet", &en::s("b_mainnet")),
+            ("html_lang", i18n::html_lang(lang)),
+            ("dir_attr", i18n::dir_attr(lang)),
+            ("b_title", &i18n::s(lang, "b_title")),
+            ("b_h1", &i18n::s(lang, "b_h1")),
+            ("b_strap2", &i18n::s(lang, "b_strap2")),
+            ("b_summary", &i18n::s(lang, "b_summary")),
+            ("b_mainnet", &i18n::s(lang, "b_mainnet")),
             // genesis-day state face: the link text derives from the rendered
             // tip — height 0 (pre-genesis) keeps the "not launched yet" face,
             // any landed block flips to the live face. Static dictionary, no
@@ -1717,24 +1812,24 @@ fn render_blocks(text: &str, stats: &Stats) -> String {
             (
                 "b_mainnet_state",
                 &if stats.height_max > 0 {
-                    en::s("b_mainnet_live")
+                    i18n::s(lang, "b_mainnet_live")
                 } else {
-                    en::s("b_mainnet_state")
+                    i18n::s(lang, "b_mainnet_state")
                 },
             ),
-            ("b_api", &en::s("b_api")),
-            ("b_rows", &en::s("b_rows")),
-            ("b_raw", &en::s("b_raw")),
-            ("b_all_h", &en::s("b_all_h")),
-            ("b_all_note", &en::s("b_all_note")),
-            ("b_older", &en::s("b_older")),
+            ("b_api", &i18n::s(lang, "b_api")),
+            ("b_rows", &i18n::s(lang, "b_rows")),
+            ("b_raw", &i18n::s(lang, "b_raw")),
+            ("b_all_h", &i18n::s(lang, "b_all_h")),
+            ("b_all_note", &i18n::s(lang, "b_all_note")),
+            ("b_older", &i18n::s(lang, "b_older")),
             ("b_sub", &sub),
-            ("strap1", &en::s("strap1")),
-            ("nav_aria", &en::s("nav_aria")),
-            ("nav_items", &en::nav_items()),
-            ("foot_aria", &en::s("foot_aria")),
-            ("foot_nav", &en::foot_nav()),
-            ("brand_home", &en::brand_home()),
+            ("strap1", &i18n::s(lang, "strap1")),
+            ("nav_aria", &i18n::s(lang, "nav_aria")),
+            ("nav_items", &i18n::nav_items(lang)),
+            ("foot_aria", &i18n::s(lang, "foot_aria")),
+            ("foot_nav", &i18n::foot_nav(lang)),
+            ("brand_home", &i18n::brand_home(lang)),
             ("blocks_table", &btable),
             ("rows_html", &rows_html),
         ],
@@ -1772,15 +1867,15 @@ fn load_pool_stats(path: Option<&str>) -> Option<Value> {
 /// accounting, captured at snapshot time — rendered as-is and labeled
 /// self-reported, distinct from the measured chain faces above (settlements
 /// themselves are ordinary on-chain sends).
-fn pool_section(pool: Option<&Value>) -> String {
+fn pool_section(pool: Option<&Value>, lang: &str) -> String {
     let Some(pool) = pool else {
         return String::new();
     };
     let s = &pool["stats"];
     let lag = if s["funding_lag"].as_bool().unwrap_or(false) {
-        en::s("i_pool_lag_yes")
+        i18n::s(lang, "i_pool_lag_yes")
     } else {
-        en::s("i_pool_lag_no")
+        i18n::s(lang, "i_pool_lag_no")
     };
     let empty = Vec::new();
     let mut rows_html = String::new();
@@ -1797,9 +1892,9 @@ fn pool_section(pool: Option<&Value>) -> String {
             r["spot_strikes"].as_u64().unwrap_or(0),
             r["fwd_strikes"].as_u64().unwrap_or(0),
             if banned {
-                format!("<b>{}</b>", en::s("i_pool_banned"))
+                format!("<b>{}</b>", i18n::s(lang, "i_pool_banned"))
             } else {
-                en::s("i_pool_active")
+                i18n::s(lang, "i_pool_active")
             },
         ));
     }
@@ -1814,39 +1909,39 @@ fn pool_section(pool: Option<&Value>) -> String {
          <tr><td>{}</td><td>{}</td></tr></table>\
          <h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>{}\
          </table><p class=\"note\">{}</p>",
-        en::s("i_pool_h"),
-        en::s("i_th_property"),
-        en::s("i_th_value"),
-        en::s("i_pool_reg"),
+        i18n::s(lang, "i_pool_h"),
+        i18n::s(lang, "i_th_property"),
+        i18n::s(lang, "i_th_value"),
+        i18n::s(lang, "i_pool_reg"),
         s["miners"].as_u64().unwrap_or(0),
-        en::s("i_pool_committed"),
+        i18n::s(lang, "i_pool_committed"),
         s["committed"].as_u64().unwrap_or(0),
-        en::s("i_pool_window"),
+        i18n::s(lang, "i_pool_window"),
         s["window_weight"].as_u64().unwrap_or(0),
-        en::s("i_pool_shares"),
+        i18n::s(lang, "i_pool_shares"),
         s["hits"].as_u64().unwrap_or(0),
-        en::s("i_pool_spot"),
+        i18n::s(lang, "i_pool_spot"),
         s["spot_ok"].as_u64().unwrap_or(0),
         s["spot_fail"].as_u64().unwrap_or(0),
         s["spot_busy"].as_u64().unwrap_or(0),
-        en::s("i_pool_rounds"),
+        i18n::s(lang, "i_pool_rounds"),
         s["rounds_paid"].as_u64().unwrap_or(0),
         s["rounds_delinquent"].as_u64().unwrap_or(0),
         s["rounds_burned"].as_u64().unwrap_or(0),
-        en::s("i_pool_lag"),
+        i18n::s(lang, "i_pool_lag"),
         lag,
-        en::s("i_pool_miners_h"),
-        en::s("i_th_miner"),
-        en::s("i_th_shares"),
-        en::s("i_th_window_weight"),
-        en::s("i_th_window_share"),
-        en::s("i_th_paid"),
-        en::s("i_th_best"),
-        en::s("i_th_spot"),
-        en::s("i_th_fwd"),
-        en::s("i_th_status"),
+        i18n::s(lang, "i_pool_miners_h"),
+        i18n::s(lang, "i_th_miner"),
+        i18n::s(lang, "i_th_shares"),
+        i18n::s(lang, "i_th_window_weight"),
+        i18n::s(lang, "i_th_window_share"),
+        i18n::s(lang, "i_th_paid"),
+        i18n::s(lang, "i_th_best"),
+        i18n::s(lang, "i_th_spot"),
+        i18n::s(lang, "i_th_fwd"),
+        i18n::s(lang, "i_th_status"),
         rows_html,
-        en::s("i_pool_note"),
+        i18n::s(lang, "i_pool_note"),
     )
 }
 
@@ -1856,6 +1951,7 @@ fn render(
     unver: &[Unverifiable],
     anchor: &[u8; 32],
     pool: Option<&Value>,
+    lang: &str,
 ) -> String {
     let supply = stats.supply_m + stats.supply_s;
     let recent: Vec<&Row> = rows.iter().rev().take(20).collect();
@@ -1956,9 +2052,10 @@ fn render(
     // the growth direction left to right. Pure static SVG (zero JS — the
     // node facts ride native <title> tooltips), palette via CSS vars so the
     // dark scheme follows the page.
-    // network curve: per-block intervals -> relative effective hashrate, plus
-    // the difficulty step. Pure static SVG (zero JS); honest RELATIVE units —
-    // work per second, no absolute hash-count calibration claimed.
+    // network curve: per-block intervals and the difficulty step. Pure
+    // static SVG (zero JS); the interval is plotted as-is — during the v1
+    // difficulty floor it reflects single-unit latency, not network effort
+    // (see net_curve_svg doc comment).
     let (net_curve, curve_n) = net_curve_svg(rows);
     let n_c = recent.len();
     let node_w = 34.0f64;
@@ -1987,7 +2084,8 @@ fn render(
         } else {
             format!("{}…", &r.block_hash[..8])
         };
-        let title = en::tf(
+        let title = i18n::tf(
+            lang,
             "i_node_title",
             &[
                 ("h", &r.height.to_string()),
@@ -1996,7 +2094,7 @@ fn render(
                 ("x", &html_esc(&hash)),
                 (
                     "g",
-                    &en::s(if r.gpu_verified { "i_gpu_verified" } else { "i_verified" }),
+                    &i18n::s(lang, if r.gpu_verified { "i_gpu_verified" } else { "i_verified" }),
                 ),
             ],
         );
@@ -2014,11 +2112,11 @@ fn render(
         ax = arrow_x,
         ax2 = arrow_x + 26.0,
         ty = mid - node_w / 2.0 + 3.5,
-        next = en::s("i_next"),
+        next = i18n::s(lang, "i_next"),
     ));
     let chain_svg = format!(
         "<svg viewBox=\"0 0 {svg_w:.0} {svg_h:.0}\" width=\"100%\" role=\"img\" aria-label=\"{aria}\" style=\"max-width:{svg_w:.0}px\">{chain_parts}</svg>",
-        aria = html_esc(&en::s("i_chain_aria")),
+        aria = html_esc(&i18n::s(lang, "i_chain_aria")),
     );
     let chain_n = n_c;
 
@@ -2026,7 +2124,8 @@ fn render(
     let (gpu_stat, gpu_sub) = if stats.n02 > 0 {
         (
             format!("{:.1}%", stats.gpu_ok as f64 * 100.0 / stats.n02 as f64),
-            en::tf(
+            i18n::tf(
+                lang,
                 "i_gpu_sub",
                 &[
                     ("a", &stats.gpu_ok.to_string()),
@@ -2037,7 +2136,8 @@ fn render(
     } else if stats.n03 > 0 {
         (
             format!("{:.1}%", stats.gpu_ok03 as f64 * 100.0 / stats.n03 as f64),
-            en::tf(
+            i18n::tf(
+                lang,
                 "i_gpu_sub",
                 &[
                     ("a", &stats.gpu_ok03.to_string()),
@@ -2047,15 +2147,16 @@ fn render(
         )
     } else {
         (
-            en::s("i_gpu_none"),
-            en::s("i_gpu_sub_none"),
+            i18n::s(lang, "i_gpu_none"),
+            i18n::s(lang, "i_gpu_sub_none"),
         )
     };
 
     // reward row: fixed under v0.2, per-height emission schedule under v0.3
     let mut reward = String::new();
     if stats.n02 > 0 {
-        reward.push_str(&en::tf(
+        reward.push_str(&i18n::tf(
+            lang,
             "i_rw_v02",
             &[("x", &format_atoms(REWARD_ATOMS as u128))],
         ));
@@ -2064,7 +2165,8 @@ fn render(
         if !reward.is_empty() {
             reward.push_str(" · ");
         }
-        reward.push_str(&en::tf(
+        reward.push_str(&i18n::tf(
+            lang,
             "i_rw_v03",
             &[
                 ("r0", &format_atoms(v03::reward_at(1) as u128)),
@@ -2077,7 +2179,8 @@ fn render(
     }
 
     let gaps_note = if stats.n03 > 0 {
-        let mut s = en::tf(
+        let mut s = i18n::tf(
+            lang,
             "i_gn_v03",
             &[
                 ("h", &stats.height_max.to_string()),
@@ -2087,30 +2190,31 @@ fn render(
             ],
         );
         if stats.n02 > 0 {
-            s.push_str(&en::s("i_gn_v02_suffix"));
+            s.push_str(&i18n::s(lang, "i_gn_v02_suffix"));
         }
         s
     } else {
-        en::s("i_gn_legacy")
+        i18n::s(lang, "i_gn_legacy")
     };
 
     let anchor_state = match stats.anchor_ok {
-        Some(true) => en::s("i_anchor_ok"),
-        Some(false) => en::s("i_anchor_bad"),
-        None => en::s("i_anchor_na"),
+        Some(true) => i18n::s(lang, "i_anchor_ok"),
+        Some(false) => i18n::s(lang, "i_anchor_bad"),
+        None => i18n::s(lang, "i_anchor_na"),
     };
     let anchor8 = v03::hash_str(anchor);
     let premine = if stats.n03 > 0 {
-        en::tf(
+        i18n::tf(
+            lang,
             "i_pm_v03",
             &[("h", &anchor8[..8]), ("state", &anchor_state)],
         )
     } else {
-        en::s("i_pm_legacy")
+        i18n::s(lang, "i_pm_legacy")
     };
 
     let audit_note = if stats.n03 > 0 {
-        en::s("i_audit_note")
+        i18n::s(lang, "i_audit_note")
     } else {
         "The split is checked per block against the protocol constant; the audit fails loudly on any deviation. This is a protocol commitment, not a promise.".to_string()
     };
@@ -2131,7 +2235,8 @@ fn render(
             .filter(|r| r.ver == Ver::V02)
             .map(|r| r.cb_m as u128 + r.cb_s as u128)
             .sum();
-        let mut note = en::tf(
+        let mut note = i18n::tf(
+            lang,
             "i_sn_v03",
             &[
                 ("n", &stats.n03.to_string()),
@@ -2140,14 +2245,15 @@ fn render(
             ],
         );
         if stats.n02 > 0 {
-            note.push_str(&en::tf(
+            note.push_str(&i18n::tf(
+                lang,
                 "i_sn_v02_suffix",
                 &[("v", &format_atoms(v02))],
             ));
         }
         note
     } else {
-        en::s("i_sn_legacy")
+        i18n::s(lang, "i_sn_legacy")
     };
 
     let unverif_section = if unver.is_empty() {
@@ -2155,11 +2261,11 @@ fn render(
     } else {
         let mut s = format!(
             "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
-            en::s("i_unverif_h"),
-            en::s("i_th_line"),
-            en::s("i_th_height"),
-            en::s("i_th_source"),
-            en::s("i_th_reason"),
+            i18n::s(lang, "i_unverif_h"),
+            i18n::s(lang, "i_th_line"),
+            i18n::s(lang, "i_th_height"),
+            i18n::s(lang, "i_th_source"),
+            i18n::s(lang, "i_th_reason"),
         );
         for u in unver {
             s.push_str(&format!(
@@ -2174,11 +2280,11 @@ fn render(
         }
         s.push_str(&format!(
             "</table><p class=\"note\">{}</p>",
-            en::s("i_unverif_note")
+            i18n::s(lang, "i_unverif_note")
         ));
         s
     };
-    let pool_section = pool_section(pool);
+    let pool_section = pool_section(pool, lang);
 
     let rendered_at = utc(
         std::time::SystemTime::now()
@@ -2186,106 +2292,111 @@ fn render(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     );
-    let sub = en::tf(
+    let sub = i18n::tf(
+        lang,
         "i_sub",
         &[("kind", stats.ledger_kind()), ("at", &rendered_at)],
     );
-    let card_height = en::tf("i_card_height", &[("blocks", &stats.n.to_string())]);
-    let curve_h = en::tf("i_curve_h", &[("n", &curve_n.to_string())]);
-    let split_val = en::tf(
+    let card_height = i18n::tf(lang, "i_card_height", &[("blocks", &stats.n.to_string())]);
+    let curve_h = i18n::tf(lang, "i_curve_h", &[("n", &curve_n.to_string())]);
+    let split_val = i18n::tf(
+        lang,
         "i_a_split_val",
         &[
             ("m", &format_atoms(stats.supply_m)),
             ("s", &format_atoms(stats.supply_s)),
         ],
     );
-    let viol = en::tf("i_a_viol", &[("n", &stats.n.to_string())]);
-    let bits_note = en::tf(
+    let viol = i18n::tf(lang, "i_a_viol", &[("n", &stats.n.to_string())]);
+    let bits_note = i18n::tf(
+        lang,
         "i_bits_note",
         &[("h", &RETARGET2_HEIGHT.to_string())],
     );
-    let last_w = en::tf(
+    let last_w = i18n::tf(
+        lang,
         "i_th_last_w",
         &[("w", &ROSTER_RECENT_WINDOW.to_string())],
     );
-    let roster_note = en::tf(
+    let roster_note = i18n::tf(
+        lang,
         "i_roster_note",
         &[("w", &ROSTER_RECENT_WINDOW.to_string())],
     );
-    let chain_h = en::tf("i_chain_h", &[("n", &chain_n.to_string())]);
+    let chain_h = i18n::tf(lang, "i_chain_h", &[("n", &chain_n.to_string())]);
 
-    en::fill(
+    i18n::fill(
         include_str!("page.html"),
         &[
-            ("html_lang", en::html_lang()),
-            ("dir_attr", en::dir_attr()),
-            ("i_title", &en::s("i_title")),
-            ("brand_home", &en::brand_home()),
-            ("nav_aria", &en::s("nav_aria")),
-            ("nav_items", &en::nav_items()),
-            ("strap1", &en::s("strap1")),
-            ("strap2", &en::s("strap2")),
-            ("i_h1", &en::s("i_h1")),
+            ("html_lang", i18n::html_lang(lang)),
+            ("dir_attr", i18n::dir_attr(lang)),
+            ("i_title", &i18n::s(lang, "i_title")),
+            ("brand_home", &i18n::brand_home(lang)),
+            ("nav_aria", &i18n::s(lang, "nav_aria")),
+            ("nav_items", &i18n::nav_items(lang)),
+            ("strap1", &i18n::s(lang, "strap1")),
+            ("strap2", &i18n::s(lang, "strap2")),
+            ("i_h1", &i18n::s(lang, "i_h1")),
             ("i_sub", &sub),
-            ("i_blocks_link", &en::s("i_blocks_link")),
-            ("i_rows_link", &en::s("i_rows_link")),
-            ("i_raw_link", &en::s("i_raw_link")),
-            ("i_files_note", &en::s("i_files_note")),
+            ("i_blocks_link", &i18n::s(lang, "i_blocks_link")),
+            ("i_rows_link", &i18n::s(lang, "i_rows_link")),
+            ("i_raw_link", &i18n::s(lang, "i_raw_link")),
+            ("i_files_note", &i18n::s(lang, "i_files_note")),
             ("height", &stats.height_max.to_string()),
             ("supply", &format_atoms(supply)),
             ("i_card_height", &card_height),
-            ("i_card_supply", &en::s("i_card_supply")),
+            ("i_card_supply", &i18n::s(lang, "i_card_supply")),
             ("miners", &stats.miners.len().to_string()),
-            ("i_card_miners", &en::s("i_card_miners")),
+            ("i_card_miners", &i18n::s(lang, "i_card_miners")),
             ("gpu_stat", &gpu_stat),
             ("gpu_sub", &gpu_sub),
             ("bits", &stats.bits_current.to_string()),
-            ("i_card_bits", &en::s("i_card_bits")),
+            ("i_card_bits", &i18n::s(lang, "i_card_bits")),
             ("supply_note", &supply_note),
             ("i_curve_h", &curve_h),
             ("net_curve", &net_curve),
-            ("i_curve_note", &en::s("i_curve_note")),
-            ("i_audit_h", &en::s("i_audit_h")),
-            ("i_th_property", &en::s("i_th_property")),
-            ("i_th_measured", &en::s("i_th_measured")),
-            ("i_a_reward", &en::s("i_a_reward")),
+            ("i_curve_note", &i18n::s(lang, "i_curve_note")),
+            ("i_audit_h", &i18n::s(lang, "i_audit_h")),
+            ("i_th_property", &i18n::s(lang, "i_th_property")),
+            ("i_th_measured", &i18n::s(lang, "i_th_measured")),
+            ("i_a_reward", &i18n::s(lang, "i_a_reward")),
             ("reward_row", &reward),
-            ("i_a_split", &en::s("i_a_split")),
+            ("i_a_split", &i18n::s(lang, "i_a_split")),
             ("i_a_split_val", &split_val),
             ("i_a_viol", &viol),
             ("violations", &stats.split_violations.to_string()),
-            ("i_a_cov", &en::s("i_a_cov")),
+            ("i_a_cov", &i18n::s(lang, "i_a_cov")),
             ("gaps_note", &gaps_note),
-            ("i_a_pre", &en::s("i_a_pre")),
+            ("i_a_pre", &i18n::s(lang, "i_a_pre")),
             ("premine_row", &premine),
             ("audit_note", &audit_note),
-            ("i_bits_h", &en::s("i_bits_h")),
-            ("i_th_height", &en::s("i_th_height")),
-            ("i_th_time", &en::s("i_th_time")),
-            ("i_th_bits", &en::s("i_th_bits")),
-            ("i_th_work", &en::s("i_th_work")),
-            ("i_th_rule", &en::s("i_th_rule")),
+            ("i_bits_h", &i18n::s(lang, "i_bits_h")),
+            ("i_th_height", &i18n::s(lang, "i_th_height")),
+            ("i_th_time", &i18n::s(lang, "i_th_time")),
+            ("i_th_bits", &i18n::s(lang, "i_th_bits")),
+            ("i_th_work", &i18n::s(lang, "i_th_work")),
+            ("i_th_rule", &i18n::s(lang, "i_th_rule")),
             ("bits_table", &bits_table),
             ("i_bits_note", &bits_note),
-            ("i_roster_h", &en::s("i_roster_h")),
-            ("i_th_miner", &en::s("i_th_miner")),
-            ("i_th_blocks", &en::s("i_th_blocks")),
-            ("i_th_share", &en::s("i_th_share")),
-            ("i_th_first_h", &en::s("i_th_first_h")),
-            ("i_th_last_h", &en::s("i_th_last_h")),
-            ("i_th_last_block", &en::s("i_th_last_block")),
+            ("i_roster_h", &i18n::s(lang, "i_roster_h")),
+            ("i_th_miner", &i18n::s(lang, "i_th_miner")),
+            ("i_th_blocks", &i18n::s(lang, "i_th_blocks")),
+            ("i_th_share", &i18n::s(lang, "i_th_share")),
+            ("i_th_first_h", &i18n::s(lang, "i_th_first_h")),
+            ("i_th_last_h", &i18n::s(lang, "i_th_last_h")),
+            ("i_th_last_block", &i18n::s(lang, "i_th_last_block")),
             ("i_th_last_w", &last_w),
-            ("i_th_gpu_blocks", &en::s("i_th_gpu_blocks")),
+            ("i_th_gpu_blocks", &i18n::s(lang, "i_th_gpu_blocks")),
             ("roster", &roster),
             ("i_roster_note", &roster_note),
             ("i_chain_h", &chain_h),
-            ("i_chain_note_pre", &en::s("i_chain_note_pre")),
-            ("i_chain_note_link", &en::s("i_chain_note_link")),
+            ("i_chain_note_pre", &i18n::s(lang, "i_chain_note_pre")),
+            ("i_chain_note_link", &i18n::s(lang, "i_chain_note_link")),
             ("chain_svg", &chain_svg),
             ("unverif_section", &unverif_section),
             ("pool_section", &pool_section),
-            ("foot_aria", &en::s("foot_aria")),
-            ("foot_nav", &en::foot_nav()),
+            ("foot_aria", &i18n::s(lang, "foot_aria")),
+            ("foot_nav", &i18n::foot_nav(lang)),
         ],
     )
 }
@@ -2388,7 +2499,7 @@ mod tests {
         walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, &a, None);
+        let html = render(&stats, &rows, &unver, &a, None, "en");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(std::path::Path::new(&dir).join("index.html"), html).unwrap();
     }
@@ -2400,12 +2511,12 @@ mod tests {
     fn blocks_face_renders_english_only() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
         let stats = aggregate(&[]);
-        let html = render_blocks(line, &stats);
+        let html = render_blocks(line, &stats, "en");
         assert!(html.contains("<html lang=\"en\">"), "blocks html lang");
         assert!(!html.contains("{b_"), "unfilled blocks token");
         assert!(!html.contains("{i_"), "unfilled i18n token");
         assert!(
-            html.contains(&en::s("b_d_height")),
+            html.contains(&i18n::s("en", "b_d_height")),
             "the English detail label is present"
         );
         assert!(!html.contains("hreflang"), "no language bar rides the face");
@@ -2421,35 +2532,35 @@ mod tests {
     fn blocks_mainnet_state_derives_from_the_rendered_tip() {
         let line = r#"{"height":1,"hash":"aabbccdd","prev":"00112233","miner":"vidi10128b4ba","ts":1700000100,"bits":4,"tx_count":1,"seals_count":2,"vouches_count":0,"gpu_verified":true,"coinbase_miner":35000000000,"coinbase_stake":15000000000,"fee_burned":0,"tx_root":"cc","seals_root":"dd","vouches_root":"ee","unit":{"seed":"12ab","nonce":7,"pow_digest":"34cd"}}"#;
         let empty = aggregate(&[]);
-        let html_pre = render_blocks(line, &empty);
+        let html_pre = render_blocks(line, &empty, "en");
         assert!(
             html_pre.contains(&format!(
                 "mainnet.html\">{}</a>",
-                en::s("b_mainnet_state")
+                i18n::s("en", "b_mainnet_state")
             )),
             "tip 0 keeps the not-launched face"
         );
         assert!(
             !html_pre.contains(&format!(
                 "mainnet.html\">{}</a>",
-                en::s("b_mainnet_live")
+                i18n::s("en", "b_mainnet_live")
             )),
             "tip 0 must not claim the chain is live"
         );
         let mut landed = aggregate(&[]);
         landed.height_max = 1;
-        let html_live = render_blocks(line, &landed);
+        let html_live = render_blocks(line, &landed, "en");
         assert!(
             html_live.contains(&format!(
                 "mainnet.html\">{}</a>",
-                en::s("b_mainnet_live")
+                i18n::s("en", "b_mainnet_live")
             )),
             "a landed block flips the face to live"
         );
         assert!(
             !html_live.contains(&format!(
                 "mainnet.html\">{}</a>",
-                en::s("b_mainnet_state")
+                i18n::s("en", "b_mainnet_state")
             )),
             "the live face must not say not-launched"
         );
@@ -2471,14 +2582,14 @@ mod tests {
         walk_vldg(&vldg, &mut rows, &mut unver, &a).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, &a, None);
+        let html = render(&stats, &rows, &unver, &a, None, "en");
         assert!(html.contains("<html lang=\"en\">"), "html lang attribute");
         assert!(!html.contains("{i_"), "unfilled i18n token");
         assert!(!html.contains("{b_"), "unfilled blocks token");
         assert!(!html.contains("hreflang"), "no language bar rides the face");
         assert!(!html.contains("/ar/"), "no per-language subtree link");
         assert!(
-            html.contains(&en::s("i_th_height")),
+            html.contains(&i18n::s("en", "i_th_height")),
             "an English label is present"
         );
     }
@@ -2489,7 +2600,7 @@ mod tests {
     /// face is honestly labeled self-reported.
     #[test]
     fn pool_section_renders_rows_and_hides_when_absent() {
-        assert_eq!(pool_section(None), "");
+        assert_eq!(pool_section(None, "en"), "");
         let pool = serde_json::json!({"stats": {
             "miners": 2, "committed": 1, "window_weight": 12, "hits": 3,
             "spot_ok": 5, "spot_fail": 0, "spot_busy": 1,
@@ -2505,7 +2616,7 @@ mod tests {
                  "paid_cum": 777, "paid_hwm": 777,
                  "spot_strikes": 3, "fwd_strikes": 0, "banned": true}
             ]}});
-        let html = pool_section(Some(&pool));
+        let html = pool_section(Some(&pool), "en");
         assert!(html.contains("aabbccdd…"), "short address form rides the row");
         assert!(html.contains("75.0%"), "window share is rendered");
         assert!(
@@ -2521,7 +2632,7 @@ mod tests {
         let mut lagged = pool.clone();
         lagged["stats"]["funding_lag"] = serde_json::json!(true);
         assert!(
-            pool_section(Some(&lagged)).contains("waiting on pool wallet funding"),
+            pool_section(Some(&lagged), "en").contains("waiting on pool wallet funding"),
             "funding lag states itself plainly"
         );
     }
@@ -2548,6 +2659,8 @@ mod tests {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            service_vouches: vec![],
+            seal_votes: vec![],
         }
     }
 
@@ -2598,6 +2711,7 @@ mod tests {
             gov: None,
             prev_hash: None,
             vouch_entries: None,
+            seal_votes: None,
         }
     }
 
@@ -2783,6 +2897,7 @@ mod tests {
                     })
                     .collect()
             }),
+            seal_votes: None,
         }
     }
 
@@ -2811,6 +2926,7 @@ mod tests {
             gov: None,
             prev_hash: prev,
             vouch_entries: Some(entries),
+            seal_votes: None,
         }
     }
 
@@ -3421,6 +3537,7 @@ mod tests {
             amount: 5,
             ops: vec![],
             gov: None,
+            challenge: None,
             first_pk: None,
             sig: vec![0u8; tnet_core::keys::SIG_LEN],
         };
@@ -3549,7 +3666,7 @@ mod tests {
         }
         let mut stats = aggregate(&rows);
         stats.container = Container::Jsonl;
-        let html = render(&stats, &rows, &unver, anchor, None);
+        let html = render(&stats, &rows, &unver, anchor, None, "en");
         (rows, html)
     }
 
@@ -3560,7 +3677,7 @@ mod tests {
         walk_vldg(vldg, &mut rows, &mut unver, anchor).unwrap();
         let mut stats = aggregate(&rows);
         stats.container = Container::Vldg;
-        let html = render(&stats, &rows, &unver, anchor, None);
+        let html = render(&stats, &rows, &unver, anchor, None, "en");
         (rows, html)
     }
 

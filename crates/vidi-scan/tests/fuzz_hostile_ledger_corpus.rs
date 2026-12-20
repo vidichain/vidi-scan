@@ -92,6 +92,8 @@ fn mk_block(h: u64, prev: [u8; 32], ts: u64, miner: [u8; 33]) -> BlockV03 {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            service_vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap()
