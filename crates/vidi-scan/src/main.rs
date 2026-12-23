@@ -954,6 +954,168 @@ fn v03_conservation(rows: &[Row]) -> Result<(), String> {
     v03_conservation_gated(rows, v03::VOUCH_BATCH_ACTIVATION_HEIGHT)
 }
 
+/// Sliding transport for the cold-start seal-vote alive window (the B-prune
+/// hotfix) — the scanner-side twin of the indexer's `SealVoteAliveWindow`
+/// and of the node's tail-cache wrapper. It carries NO rule of its own: the
+/// alive predicate is tnet-core's [`v03::seal_vote_alive_set`], the one
+/// implementation the node's scan and the auditor's replay mirror consume.
+/// Each committed block is read once (the pure function over the one-block
+/// window `[b, b+1)` answers that block's valid-vote signer set); a
+/// per-address count folds the queued blocks into exactly the set union the
+/// pure function takes over the whole window, so the amortized cost per
+/// block is one push and one pop.
+///
+/// Read-point parity with the node wrapper: `None` below the draw pin (the
+/// filter rides the draw-active gate — pre-pin faces stay byte-identical and
+/// demand no window coverage); in the draw regime the window
+/// `[max(1, h-K), h)` (K = [`v03::SEAL_VOTE_ALIVE_WINDOW`]) must be fully
+/// covered — every height committed in order — or the read is a typed
+/// refusal (the honest halt), never a silently shrunken window.
+#[derive(Debug, Default)]
+struct SealVoteAliveWindow {
+    /// `(height, that block's valid-vote signer set)` for the committed
+    /// blocks not yet retired, oldest first.
+    queue: std::collections::VecDeque<(u64, Vec<[u8; 33]>)>,
+    /// per address: how many queued blocks carry one of its valid votes.
+    counts: BTreeMap<[u8; 33], usize>,
+    /// the newest committed height.
+    last: Option<u64>,
+    /// set when a block arrived out of strict height order; read only in
+    /// the draw regime (see [`SealVoteAliveWindow::push`]).
+    tainted: bool,
+}
+
+/// The minimal block face [`v03::seal_vote_alive_set`] reads: only
+/// `header.height` and `body.seal_votes` are consulted, every other field
+/// is inert for the alive predicate.
+fn alive_face(height: u64, votes: &[v03::SealVoteV03]) -> BlockV03 {
+    BlockV03 {
+        header: v03::HeaderV03 {
+            height,
+            prev: [0u8; 32],
+            ts: 0,
+            bits: 0,
+            unit: v03::UnitV03 {
+                seed: [0u8; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: [0u8; 33],
+            tx_count: 0,
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        },
+        body: v03::BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+            service_vouches: vec![],
+            seal_votes: votes.to_vec(),
+        },
+    }
+}
+
+impl SealVoteAliveWindow {
+    /// The lowest height the read point `h` needs — the node wrapper's
+    /// `lo.max(1)` face (height 0 is the anchor, never a block face).
+    fn lowest_needed(h: u64) -> u64 {
+        h.saturating_sub(v03::SEAL_VOTE_ALIVE_WINDOW).max(1)
+    }
+
+    /// Commit one accepted block's seal votes into the window. A repeated or
+    /// out-of-order height cannot be checked for coverage afterwards: it is
+    /// REMEMBERED here and refused at the first draw-regime read — never at
+    /// this commit point, so the pre-pin replay keeps exactly the failure
+    /// faces it shipped with (below the pin nothing reads the window).
+    fn push(&mut self, height: u64, votes: &[v03::SealVoteV03]) {
+        if self.last.is_some_and(|last| height <= last) {
+            self.tainted = true;
+        }
+        if self.last.is_none_or(|last| height > last) {
+            self.last = Some(height);
+        }
+        // the pure function re-checks its own window: the one-block window
+        // [h, h+1) answers exactly this block's valid-vote signers
+        let signers: Vec<[u8; 33]> =
+            v03::seal_vote_alive_set(std::slice::from_ref(&alive_face(height, votes)), height + 1)
+                .into_iter()
+                .collect();
+        for a in &signers {
+            *self.counts.entry(*a).or_insert(0) += 1;
+        }
+        self.queue.push_back((height, signers));
+    }
+
+    /// The alive set the transition at height `h` consumes (block `h` is not
+    /// pushed yet). `draw_active` is the draw-active gate
+    /// (`v03::verify_draw_active_at(h)` in production — the node wrapper's
+    /// own gate): `false` answers `None` without touching the window (an
+    /// empty set is NOT a neutral answer: it would empty the candidate pool
+    /// and fork the replay from the node); `true` demands full coverage of
+    /// `[max(1, h-K), h)`.
+    fn alive_at(
+        &mut self,
+        h: u64,
+        draw_active: bool,
+    ) -> Result<Option<std::collections::BTreeSet<[u8; 33]>>, String> {
+        if !draw_active {
+            return Ok(None);
+        }
+        if self.tainted {
+            return Err(
+                "b-prune alive window: the committed blocks arrived out of strict height order \
+                 (repeated or backwards height) — honest halt: the draw plan cannot be derived \
+                 on a window whose coverage cannot be checked"
+                    .to_string(),
+            );
+        }
+        let lo = Self::lowest_needed(h);
+        while self.queue.front().is_some_and(|(bh, _)| *bh < lo) {
+            let (_, signers) = self.queue.pop_front().expect("front checked above");
+            for a in &signers {
+                let c = self
+                    .counts
+                    .get_mut(a)
+                    .expect("the count tracks every queued signer");
+                *c -= 1;
+                if *c == 0 {
+                    self.counts.remove(a);
+                }
+            }
+        }
+        // strict-order pushes + exactly (h - lo) queued blocks BELOW h,
+        // the oldest at lo == the heights [lo, h) and nothing else. Only
+        // entries below `h` count, so the check does not depend on the
+        // caller's read/push order (a block already queued at or past `h`
+        // can never paper over a gap inside the window). The span is 0 only
+        // at h = 0 (the anchor height: an empty window by definition).
+        let span = h.saturating_sub(lo);
+        let below_h = self.queue.iter().filter(|(bh, _)| *bh < h).count() as u64;
+        let covered = below_h == span
+            && (span == 0 || self.queue.front().is_some_and(|(bh, _)| *bh == lo));
+        if !covered {
+            return Err(format!(
+                "b-prune alive window: body faces [{lo}, {h}) are not fully covered at h={h} \
+                 (queued {} blocks, oldest {:?}, newest {:?}) — honest halt: the draw plan \
+                 cannot be derived on an incomplete window",
+                self.queue.len(),
+                self.queue.front().map(|(bh, _)| *bh),
+                self.queue.back().map(|(bh, _)| *bh),
+            ));
+        }
+        Ok(Some(self.counts.keys().copied().collect()))
+    }
+}
+
 /// The injectable seam of [`v03_conservation`] (the `*_from` two-branch
 /// convention): `batch_activation` overrides the shipped gate so the
 /// window-batched duty path is end-to-end testable while the shipped constant
@@ -962,6 +1124,9 @@ fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result
     let batch_active = |h: u64| v03::vouch_batch_active_from(batch_activation, h);
     let mut st = StateV03::default();
     let mut emission = 0u128;
+    // the cold-start alive window (B-prune hotfix): fed at every accepted
+    // block's commit point, read right before that block's transition
+    let mut alive_window = SealVoteAliveWindow::default();
     // The window-batched replay state: the claim table is a DERIVED CACHE of
     // the walked block stream — never consensus state — rebuilt in lock step
     // exactly as the node commits (first sightings install at the block's
@@ -1051,6 +1216,16 @@ fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result
         genesis_anchor_cache = anchor_cache;
         let (m, s) = v03::coinbase_for(r.height);
         emission += m as u128 + s as u128;
+        // The cold-start alive window (B-prune hotfix): the scanner hands
+        // its transition the SAME set the node's tail-cache scan hands its
+        // own — `None` below the draw pin, the valid seal-vote signers of
+        // the committed window blocks [h-K, h) in the draw regime, and a
+        // typed refusal when the replay holds no body for a window height
+        // (never a silently shrunken window). The rule is tnet-core's
+        // `seal_vote_alive_set`; the sliding window only feeds it, so the
+        // duty state the scanner replays is the node's own past the pin.
+        let alive = alive_window.alive_at(r.height, v03::verify_draw_active_at(r.height))?;
+        let seal_votes = r.seal_votes.as_deref().unwrap_or(&[]);
         st.advance_block_v03_duty(
             r.height,
             miner,
@@ -1065,9 +1240,13 @@ fn v03_conservation_gated(rows: &[Row], batch_activation: Option<u64>) -> Result
                 // body-less rows is refused above at/after the pin; below
                 // the pin the core leaves them unused and replay stays
                 // byte-identical)
-                seal_votes: r.seal_votes.as_deref().unwrap_or(&[]),
+                seal_votes,
             },
+            alive.as_ref(),
         )?;
+        // the commit point: the accepted block joins the alive window (the
+        // next height's read needs it; a refused block never gets here)
+        alive_window.push(r.height, seal_votes);
     }
     if emission == 0 {
         return Ok(()); // pure v0.2 export: nothing to replay
@@ -4014,5 +4193,236 @@ mod tests {
         let m1 = s.miners.iter().find(|m| m.miner == g1).expect("miner 0x31");
         assert_eq!((m0.blocks, m0.gpu_blocks), (1, 1));
         assert_eq!((m1.blocks, m1.gpu_blocks), (1, 0));
+    }
+}
+
+/// The cold-start alive window (B-prune hotfix): the scanner-side
+/// transport's parity pins against the ONE pure implementation
+/// (`v03::seal_vote_alive_set`) — the same predicate the node's tail-cache
+/// scan and the auditor's replay mirror consume.
+#[cfg(test)]
+mod alive_window_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tnet_core::v03::{seal_vote_alive_set, SealVoteV03, SEAL_VOTE_ALIVE_WINDOW, VERIFY_DRAW_HEIGHT};
+
+    /// A synthetic signer identity: the pure `addr_bytes_of_pk` rule over a
+    /// fixed pk vector (the predicate hashes the pk; it never validates it).
+    fn addr(tag: u8) -> [u8; 33] {
+        v03::addr_bytes_of_pk(&[tag; 37])
+    }
+
+    /// A zero-field vote face cast by leg `tag` at `height`.
+    fn vote(tag: u8, height: u64, ok: bool) -> SealVoteV03 {
+        SealVoteV03 {
+            pk: vec![tag; 37],
+            seed: [0u8; 32],
+            nonce: 0,
+            height,
+            miner: [0u8; 33],
+            ok,
+            toks: [0; 4],
+            logits_digest: [0u8; 32],
+            pow_digest: [0u8; 32],
+            prompt_sha: [0u8; 32],
+            extras: vec![],
+            duration_ms: 0,
+            sig: vec![],
+        }
+    }
+
+    const DEAD_LEG: u8 = 7;
+
+    /// The block at `h` carries a deterministic, height-dependent vote set:
+    /// three rotating ok voters, a carried rejection (never service
+    /// evidence), and one leg that stops voting at `dead_after` — the dead
+    /// leg the draw regime must cull.
+    fn votes_at(h: u64, dead_after: u64) -> Vec<SealVoteV03> {
+        let mut v = vec![
+            vote((h % 5) as u8, h, true),
+            vote(((h + 2) % 5) as u8, h, true),
+            vote(((h + 3) % 5) as u8, h, true),
+            vote(6, h, false),
+        ];
+        if h < dead_after {
+            v.push(vote(DEAD_LEG, h, true));
+        }
+        v
+    }
+
+    fn chain(lo: u64, hi: u64, dead_after: u64) -> Vec<BlockV03> {
+        (lo..=hi).map(|h| alive_face(h, &votes_at(h, dead_after))).collect()
+    }
+
+    fn fed(blocks: &[BlockV03]) -> SealVoteAliveWindow {
+        let mut w = SealVoteAliveWindow::default();
+        for b in blocks {
+            w.push(b.header.height, &b.body.seal_votes);
+        }
+        w
+    }
+
+    /// Parity premise 1: the per-block fold equals the pure function taken
+    /// over the whole window, at EVERY height of a contiguous chain — the
+    /// window is exactly the blocks with heights in [h-K, h) and nothing
+    /// else (lower edge h.saturating_sub(K), the node's own).
+    #[test]
+    fn window_equals_the_pure_function_at_every_height() {
+        let blocks = chain(1, 3 * SEAL_VOTE_ALIVE_WINDOW + 7, u64::MAX);
+        let mut w = SealVoteAliveWindow::default();
+        // every block below the read height is committed already
+        let mut next = 0usize;
+        for h in 1..=(3 * SEAL_VOTE_ALIVE_WINDOW + 8) {
+            while next < blocks.len() && blocks[next].header.height < h {
+                w.push(blocks[next].header.height, &blocks[next].body.seal_votes);
+                next += 1;
+            }
+            let whole = seal_vote_alive_set(blocks.iter(), h);
+            let folded = w.alive_at(h, true).expect("contiguous chain covers the window");
+            assert_eq!(folded, Some(whole), "h={h}");
+        }
+    }
+
+    /// Parity premise 2: below the draw pin the read answers `None` — never
+    /// `Some(empty)` — and leaves the window untouched.
+    #[test]
+    fn below_the_draw_pin_the_read_is_none_and_leaves_the_window_untouched() {
+        let pin = VERIFY_DRAW_HEIGHT.expect("the shipped draw pin");
+        let w0 = fed(&chain(1, 300, u64::MAX));
+        let mut w = fed(&chain(1, 300, u64::MAX));
+        assert!(!v03::verify_draw_active_at(300), "300 is below the pin {pin}");
+        assert_eq!(w.alive_at(300, v03::verify_draw_active_at(300)).unwrap(), None);
+        assert_eq!(w.queue.len(), w0.queue.len(), "no block is retired below the pin");
+        assert_eq!(w.counts.len(), w0.counts.len());
+    }
+
+    /// Parity premise 3: a window the replay cannot fully cover is a typed
+    /// refusal (the honest halt) — never a silently shrunken or empty set
+    /// (an empty set would cull the whole candidate pool).
+    #[test]
+    fn a_missing_or_repeated_height_is_a_typed_halt_not_an_empty_set() {
+        // a gap inside the window
+        let gapped: Vec<BlockV03> = chain(1, 300, u64::MAX)
+            .into_iter()
+            .filter(|b| b.header.height != 250)
+            .collect();
+        let mut w = fed(&gapped);
+        let err = w.alive_at(300, true).expect_err("a gap inside the window must refuse");
+        assert!(err.contains("not fully covered"), "{err}");
+
+        // a repeated height: remembered at the commit point, refused at the
+        // first draw-regime read
+        let mut w = SealVoteAliveWindow::default();
+        let blocks = chain(1, 300, u64::MAX);
+        for b in &blocks {
+            w.push(b.header.height, &b.body.seal_votes);
+            if b.header.height == 10 {
+                w.push(10, &b.body.seal_votes);
+            }
+        }
+        let err = w.alive_at(300, true).expect_err("a repeated height must refuse");
+        assert!(err.contains("out of strict height order"), "{err}");
+    }
+
+    /// A block that arrives out of order below the pin adds NO failure face
+    /// there: the pre-pin replay keeps exactly the behaviour it shipped with.
+    #[test]
+    fn an_out_of_order_block_below_the_pin_never_fails_the_replay() {
+        let mut w = SealVoteAliveWindow::default();
+        let blocks = chain(1, 200, u64::MAX);
+        for b in &blocks {
+            w.push(b.header.height, &b.body.seal_votes);
+            if b.header.height == 50 {
+                w.push(50, &b.body.seal_votes);
+            }
+        }
+        for h in [51u64, 150, 201] {
+            assert_eq!(w.alive_at(h, v03::verify_draw_active_at(h)).unwrap(), None);
+        }
+    }
+
+    /// Below the draw pin the transition consumes `None`, so the replayed
+    /// duty state is identical to the legacy (six-argument) call at every
+    /// height — the pre-pin faces stay byte-identical.
+    #[test]
+    fn pre_pin_transition_is_identical_to_the_legacy_call() {
+        let blocks = chain(1, 400, u64::MAX);
+        let mut w = SealVoteAliveWindow::default();
+        let mut st = StateV03::default();
+        let mut legacy = StateV03::default();
+        for b in &blocks {
+            let h = b.header.height;
+            let alive = w.alive_at(h, v03::verify_draw_active_at(h)).expect("below the pin");
+            assert_eq!(alive, None);
+            let duty = BlockDuty {
+                prev_hash: b.header.prev,
+                vouches: &[],
+                served: &[],
+                seal_votes: &b.body.seal_votes,
+            };
+            st.advance_block_v03_duty(h, b.header.miner, &[], 0, &[], &duty, alive.as_ref())
+                .expect("pre-pin transition");
+            legacy
+                .advance_block_v03_duty(h, b.header.miner, &[], 0, &[], &duty, None)
+                .expect("legacy pre-pin transition");
+            w.push(h, &b.body.seal_votes);
+            assert_eq!(st, legacy, "pre-pin state diverged at h={h}");
+        }
+    }
+
+    /// Past the draw pin the set the scanner derives equals the auditor's
+    /// replay mirror — `seal_vote_alive_set` over the last K committed rows
+    /// — at every height, the dead leg is culled, and the duty faces fed
+    /// either set are identical.
+    #[test]
+    fn post_pin_set_and_duty_face_equal_the_auditor_mirror() {
+        let pin = VERIFY_DRAW_HEIGHT.expect("the shipped draw pin");
+        let k = SEAL_VOTE_ALIVE_WINDOW;
+        let dead_after = pin - 40;
+        // the window is fed from well below the pin so every draw-regime
+        // read has its full [h-K, h) coverage
+        let rows = chain(pin - 3 * k, pin + 2 * k, dead_after);
+        let mut w = SealVoteAliveWindow::default();
+        let locked = |st: &mut StateV03| {
+            for tag in 0u8..10 {
+                st.locked.insert(addr(tag), v03::VERIFIER_MIN_LOCK);
+                st.locked_since.insert(addr(tag), 0);
+            }
+        };
+        let (mut st, mut mirror_state) = (StateV03::default(), StateV03::default());
+        locked(&mut st);
+        locked(&mut mirror_state);
+        let mut saw_dead_before = false;
+        let mut saw_culled_after = false;
+        for (i, b) in rows.iter().enumerate() {
+            let h = b.header.height;
+            let draw_active = v03::verify_draw_active_at(h);
+            let alive = w.alive_at(h, draw_active).expect("contiguous rows cover the window");
+            if h >= pin {
+                assert!(draw_active, "the draw regime is active at h={h}");
+                // the auditor's expression over the rows built so far
+                let mirror: BTreeSet<[u8; 33]> =
+                    seal_vote_alive_set(rows[i.saturating_sub(k as usize)..i].iter(), h);
+                assert_eq!(alive.as_ref(), Some(&mirror), "h={h}");
+                let duty = BlockDuty {
+                    prev_hash: b.header.prev,
+                    vouches: &[],
+                    served: &[],
+                    seal_votes: &b.body.seal_votes,
+                };
+                let rx = st.advance_block_v03_duty(h, b.header.miner, &[], 0, &[], &duty, alive.as_ref());
+                let ry = mirror_state.advance_block_v03_duty(h, b.header.miner, &[], 0, &[], &duty, Some(&mirror));
+                assert_eq!(rx, ry, "h={h}");
+                assert_eq!(st, mirror_state, "duty face diverged at h={h}");
+                if mirror.contains(&addr(DEAD_LEG)) {
+                    saw_dead_before = true;
+                } else {
+                    saw_culled_after = true;
+                }
+            }
+            w.push(h, &b.body.seal_votes);
+        }
+        assert!(saw_dead_before, "the dead leg is alive while it still votes");
+        assert!(saw_culled_after, "the dead leg is culled once its votes leave the window");
     }
 }
